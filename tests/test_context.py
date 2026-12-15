@@ -219,3 +219,22 @@ def test_no_implicit_remote(monkeypatch):
     assert decisions({"rerank": {"provider": "jev", "consent": True}}) is None
     with pytest.raises(ValueError):
         Decisions(provider="nemotron", consent=True, snippets="false")
+
+
+def test_key_filter_does_not_skip_its_own_source(tmp_path):
+    from pathlib import Path
+
+    from papr_code_context import index
+
+    path = tmp_path / "source.py"
+    path.write_text(Path(index.__file__).read_text())
+    assert index.source(tmp_path, "source.py")
+    for header in [
+        "PRIVATE KEY",
+        "EC PRIVATE KEY",
+        "OPENSSH PRIVATE KEY",
+        "ENCRYPTED PRIVATE KEY",
+        "RSA PRIVATE KEY",
+    ]:
+        path.write_text("-----BEGIN " + header + "-----\nfixture only\n")
+        assert index.source(tmp_path, "source.py") is None

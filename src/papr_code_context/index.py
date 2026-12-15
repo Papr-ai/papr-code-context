@@ -135,7 +135,11 @@ def source(root, name):
             if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
                 return None
             data = f.read(LIMIT + 1)
-        if len(data) > LIMIT or b"\0" in data or b"PRIVATE KEY-----" in data:
+        if (
+            len(data) > LIMIT
+            or b"\0" in data
+            or re.search(rb"-----BEGIN (?:[A-Z0-9 -]+ )?PRIVATE KEY-----", data)
+        ):
             return None
         text = data.decode("utf8")
         return text if text.strip() else None

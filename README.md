@@ -14,6 +14,12 @@ This is a standalone implementation of the [Papr Work](https://github.com/Papr-a
 
 From a checkout of this repository, in a fresh Python 3.11 or 3.12 environment, install `python -m pip install '.[mcp]'`. Alternatively install the wheel from [Releases](https://github.com/Papr-ai/papr-code-context/releases) with the `mcp` extra. No PyPI release is assumed. Use a trusted interpreter outside the repo you intend to search.
 
+To use the published wheel with MCP, in a fresh environment:
+
+```sh
+python -m pip install 'papr-code-context[mcp] @ https://github.com/Papr-ai/papr-code-context/releases/download/v0.1.0a2/papr_code_context-0.1.0a2-py3-none-any.whl'
+```
+
 ```python
 from papr_code_context import fetch_small, Local
 
