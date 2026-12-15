@@ -1,0 +1,12 @@
+.venv/
+*.py[cod]
+__pycache__/
+.*_cache/
+dist/
+build/
+*.egg-info/
+.DS_Store
+.env*
+*.sqlite*
+*.onnx
+*.safetensors
