@@ -23,6 +23,7 @@ if ! command -v docker >/dev/null; then
   nvidia-ctk runtime configure --runtime=docker && systemctl restart docker || fail "nvidia runtime"
 fi
 SERVER=vllm
+docker rm -f vllm >/dev/null 2>&1 || true  # a spot restart re-runs this script
 if ! docker run -d --name vllm --gpus all --shm-size=1g -p 127.0.0.1:8000:8000 \
   vllm/vllm-openai:nemotron-3.5-decision-8b nvidia/NVIDIA-Nemotron-3.5-Decision-8B-BF16 --revision cb83b363e8cb \
   --host 0.0.0.0 --port 8000 --dtype bfloat16 --max-model-len 16384 --max-num-batched-tokens 16384 \
@@ -35,17 +36,20 @@ if ! docker run -d --name vllm --gpus all --shm-size=1g -p 127.0.0.1:8000:8000 \
 fi
 echo "server=$SERVER"
 gcloud storage cp -q "$B/dataset/v1/*" cb/data/ && gcloud storage cp -q "$B/vectors/$VEC/out/v10_int8/*" cb/vecs/ || fail "data"
-git clone -q "$REPO" repo && (cd repo && git checkout -q "$REF") || fail "clone"
-uv venv -q -p 3.12 py && VIRTUAL_ENV=$W/py uv pip install -q numpy httpx tree-sitter tree-sitter-python tree-sitter-javascript tree-sitter-typescript || fail "pip"
+rm -rf repo; git clone -q "$REPO" repo && (cd repo && git checkout -q "$REF") || fail "clone"
+rm -rf py; uv venv -q -p 3.12 py && VIRTUAL_ENV=$W/py uv pip install -q numpy httpx tree-sitter tree-sitter-python tree-sitter-javascript tree-sitter-typescript || fail "pip"
 for i in $(seq 1 180); do curl -sf 127.0.0.1:8000/v1/models >/dev/null && break; sleep 10; done
 curl -sf 127.0.0.1:8000/v1/models || fail "vllm did not start"
 # Warm-up so the first timed request isn't a cold start.
 curl -s 127.0.0.1:8000/v1/systemone -H 'Content-Type: application/json' -d '{"model":"nvidia/NVIDIA-Nemotron-3.5-Decision-8B-BF16","state":{"x":"warm"},"questions":{"q":{"type":"noul","instructions":"Is this warm?"}}}'
 R="$W/py/bin/python repo/bench/curation_bench.py cb/data cb/vecs"
 echo "== bench start $(date -u +%T)"
-$R cb/nemotron_accuracy_1.5s.json --rerank nemotron --layout accuracy --timeout 1.5
-$R cb/nemotron_throughput_1.5s.json --rerank nemotron --layout throughput --timeout 1.5
-$R cb/nemotron_accuracy_10s.json --rerank nemotron --layout accuracy --timeout 10
-$R cb/nemotron_throughput_10s.json --rerank nemotron --layout throughput --timeout 10
+# ARMS (metadata) = "layout:timeout ...", e.g. "accuracy:1.5 throughput:10". Finished arms are skipped after a restart.
+ARMS=$(md arms | tr ';' ' '); ARMS=${ARMS:-"accuracy:1.5 throughput:1.5 accuracy:30 throughput:30"}
+for a in $ARMS; do
+  L=${a%%:*}; T=${a##*:}; F=cb/nemotron_${L}_${T}s.json
+  gcloud storage ls $OUT/$(basename $F) >/dev/null 2>&1 && continue
+  $R $F --rerank nemotron --layout $L --timeout $T && gcloud storage cp -q $F $OUT/
+done
 up; echo DONE > $W/DONE; gcloud storage cp -q $W/DONE $OUT/DONE
 [ "$(md keep)" = 1 ] || shutdown -h now

@@ -3,7 +3,7 @@
 #   launch_nemotron.sh <bench prefix gs://.../curation_bench> <run id> <git ref> [vectors key]
 # SOC 2 VM policy: project SSH keys blocked, purpose label set, VM deleted on exit.
 set -euo pipefail
-B=$1; RUN=$2; REF=$3; VEC=${4:-4596a3478f5b-ceddd7f112aa6}
+B=$1; RUN=$2; REF=$3; VEC=${4:-4596a3478f5b-ceddd7f112aa6}; ARMS=${5:-}
 OUT="$B/runs/$RUN"; NAME=nemo-$(date +%s); ZONE=""
 gcloud storage cp -q "$(dirname "$0")/run_nemotron.sh" "$OUT/run_nemotron.sh"
 for z in us-central1-a us-central1-b us-central1-c us-east4-a us-east1-c us-east1-d us-west1-a us-west1-b; do
@@ -11,7 +11,7 @@ for z in us-central1-a us-central1-b us-central1-c us-east4-a us-east1-c us-east
       --image-family pytorch-2-9-cu129-ubuntu-2204-nvidia-580 --image-project deeplearning-platform-release \
       --boot-disk-size 150 --maintenance-policy TERMINATE --scopes cloud-platform \
       --provisioning-model SPOT --instance-termination-action STOP --labels purpose=curation-bench \
-      --metadata "startup-script-url=$OUT/run_nemotron.sh,bench=$B,out=$OUT,repo=https://github.com/Papr-ai/papr-code-context.git,ref=$REF,vectors=$VEC,install-nvidia-driver=True,block-project-ssh-keys=TRUE" \
+      --metadata "startup-script-url=$OUT/run_nemotron.sh,bench=$B,out=$OUT,repo=https://github.com/Papr-ai/papr-code-context.git,ref=$REF,vectors=$VEC,arms=${ARMS// /;},install-nvidia-driver=True,block-project-ssh-keys=TRUE" \
       --quiet >/dev/null 2>&1; then ZONE=$z; break; fi
 done
 [ -n "$ZONE" ] || { echo "::error::no spot L4 capacity"; exit 1; }
