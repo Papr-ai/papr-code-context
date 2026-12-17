@@ -29,7 +29,7 @@ def main():
             good = now >= want - TOLERANCE
             ok &= good
             print(f"| {group} | {m} | {want} | {now} | {'ok' if good else 'REGRESSION'} |")
-    if a.arm.endswith("_jev") and got["miss"]["top3"] < FLOOR_TOP3:
+    if a.arm in ("graph_jev", "graph_nemotron") and got["miss"]["top3"] < FLOOR_TOP3:
         ok = False
         print(f"\nBelow the floor: {got['miss']['top3']} < {FLOOR_TOP3} of 50 misses in the 3 pointers.")
     sys.exit(0 if ok else 1)

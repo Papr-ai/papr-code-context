@@ -26,7 +26,7 @@ jobs:
     # Forks get no cloud credentials: the gate runs on branches of this repo only.
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 150
     steps:
       - uses: actions/checkout@v4
         with:
@@ -64,12 +64,17 @@ jobs:
           gcloud storage cp -q "$P/out/v10_int8/*" cb/vecs/
       - name: Graph arm (no decision model)
         run: python bench/curation_bench.py cb/data cb/vecs cb/graph.json
-      - name: Decision arm (Jev)
+      # Decision arm = the default model (NVIDIA Nemotron 3.5 Decision 8B), served by vLLM on a spot L4 that this job
+      # starts and deletes. Needs no API key. Runs on push to main and on demand (it costs ~15 GPU-minutes).
+      - name: Decision arm (Nemotron on a GPU)
+        if: github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'bench-gpu')
         env:
-          PAPR_API_KEY: ${{ secrets.JEV_BENCH_PAPR_API_KEY }}
+          BENCH: ${{ vars.BENCH_PREFIX }}
+          KEY: ${{ steps.key.outputs.key }}
         run: |
-          if [ -z "$PAPR_API_KEY" ]; then echo "::warning::JEV_BENCH_PAPR_API_KEY not set: decision arm skipped"; exit 0; fi
-          python bench/curation_bench.py cb/data cb/vecs cb/graph_jev.json --rerank papr
+          RUN=pcc-ci-${{ github.run_id }}
+          bash bench/gpu/launch_nemotron.sh "$BENCH" "$RUN" "${{ github.sha }}" "$KEY"
+          gcloud storage cp -q "$BENCH/runs/$RUN/nemotron_accuracy_1.5s.json" cb/graph_nemotron.json
       - name: Gate
         id: gate
         run: |
@@ -77,7 +82,7 @@ jobs:
           { echo "## Curation Bench (papr-code-context)"; echo; echo "### Graph"
             python bench/gate.py cb/graph.json --arm graph; G=$?
             J=0
-            if [ -f cb/graph_jev.json ]; then echo; echo "### Graph + Jev"; python bench/gate.py cb/graph_jev.json --arm graph_jev; J=$?; fi
+            if [ -f cb/graph_nemotron.json ]; then echo; echo "### Graph + Nemotron (default)"; python bench/gate.py cb/graph_nemotron.json --arm graph_nemotron; J=$?; fi
             echo; echo "Floor: 41 of 50 grep misses in the 3 pointers (decision arm). Tolerance: 1 row."
           } > cb/report.md
           cat cb/report.md >> "$GITHUB_STEP_SUMMARY"

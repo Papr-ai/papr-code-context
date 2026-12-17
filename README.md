@@ -87,12 +87,12 @@ Settings: `~/.config/papr-code-context/settings.json` (owner-only). Setup won't 
 
 | Setting | Our default (best on the bench) | Alternatives |
 |---|---|---|
-| `rerank` | `"auto"`: Jev via Papr if `PAPR_API_KEY` is set, else TypeSafe Jev if `TYPESAFE_API_KEY` is set, else local | `None` (nothing leaves the machine), `"nemotron"` (your loopback server), `"jev"`, `"papr"` |
+| `rerank` | `"auto"`: NVIDIA Nemotron 3.5 Decision 8B if you run it on `127.0.0.1`, else the local graph order. No key, no hosted service. | `None` (decision pass off), `"jev"` / `"papr"` (Jev, with **your own** key) |
 | `fire` | `"repo_wide"`: every unscoped grep, hit or miss | `"miss"`: only when grep found nothing |
 | `use_request` | `True`: read the newest user message from the Claude Code transcript (read-only, tail only) | `False`: the grep pattern alone (35 vs 44 of 50 misses recovered) |
 | graph parser | tree-sitter when `.[graph]` is installed | regex fallback, no extra dependency |
 
-With `consent=True` you approve indexing **and**, when a decision service is configured, sending the query, the user's latest message, the grep command, up to 20 relative paths and 900-character snippets to it.
+With the default, nothing leaves your machine: the decision model runs on your own loopback server. If you choose Jev, `consent=True` also approves sending the query, your latest message, the grep command, up to 20 relative paths and 900-character snippets to that service. We never provide or bundle a key.
 
 ### Optional 4B and decision models
 
@@ -100,8 +100,21 @@ For [4B](https://huggingface.co/papr-ai/papr-embed-code-1-4b/tree/1c7d4003c610ee
 
 A decision service gets the query, the user's latest message, the grep command and up to 20 relative paths with 900-character snippets (`"snippets": false` sends paths only, which scores lower). Only trust services permitted to receive those fields. Never commit a key.
 
-- Local server: `"rerank": {"provider":"nemotron","consent":true,"port":8000}`. Supply your own [Nemotron 3.5 Decision 8B](https://huggingface.co/nvidia/NVIDIA-Nemotron-3.5-Decision-8B-BF16) server on `127.0.0.1` supporting `/v1/systemone`. Set `model` to your served alias if needed. This does not install NVIDIA weights, verify the server's privacy or promise Mac compatibility.
-- Remote: `"rerank": {"provider":"jev","consent":true}` with `TYPESAFE_API_KEY`, or `"papr"` with `PAPR_API_KEY` (same Jev model through the Papr memory server). Missing key keeps local ranking.
+#### Default: NVIDIA Nemotron 3.5 Decision 8B on your machine
+
+[`nvidia/NVIDIA-Nemotron-3.5-Decision-8B-BF16`](https://huggingface.co/nvidia/NVIDIA-Nemotron-3.5-Decision-8B-BF16) v1.0 (revision `cb83b363e8cb`, released 2026-12-15, [OpenMDW-1.1](https://openmdw.ai/license/1-1/)). Hosted by NVIDIA at [build.nvidia.com](https://build.nvidia.com/nvidia/nemotron-3.5-decision-8b); this package only talks to a server on `127.0.0.1`. With `rerank="auto"` the hook checks `127.0.0.1:8080` then `:8000` once (results cached 10 minutes), trusts only a server whose `/v1/models` names a Nemotron Decision model, and never starts one for you.
+
+- **Linux + NVIDIA GPU (official, Ampere or newer, ~17 GB BF16):**
+  `docker run --rm --gpus all -p 127.0.0.1:8000:8000 vllm/vllm-openai:nemotron-3.5-decision-8b nvidia/NVIDIA-Nemotron-3.5-Decision-8B-BF16 --dtype bfloat16 --max-model-len 16384 --max-num-batched-tokens 16384`
+  or `transformers serve nvidia/NVIDIA-Nemotron-3.5-Decision-8B-BF16 --trust-remote-code --device cuda:0 --dtype bfloat16 --host 127.0.0.1 --port 8000` (Transformers 5.23.x).
+- **Mac / CPU (community conversion, not from NVIDIA):** llama.cpp b13263 or later with [`dbirks/NVIDIA-Nemotron-3.5-Decision-8B-GGUF`](https://huggingface.co/dbirks/NVIDIA-Nemotron-3.5-Decision-8B-GGUF):
+  `llama-server -hf dbirks/NVIDIA-Nemotron-3.5-Decision-8B-GGUF:Q8_0 -ngl 999 --host 127.0.0.1 --port 8080 --ctx-size 16384 --batch-size 16384 --ubatch-size 16384` (Q8_0 ≈ 9 GB; Q4_K_M ≈ 5.2 GB for 16 GB machines).
+
+Pin a port explicitly with `"rerank": {"provider":"nemotron","consent":true,"port":8000}`; `"layout": "throughput"` reads all 20 candidates in one pass (faster, can change scores).
+
+#### Optional: Jev (bring your own key)
+
+`"rerank": {"provider":"jev","consent":true}` with **your own** `TYPESAFE_API_KEY`, or `"papr"` with your own `PAPR_API_KEY`. Never picked automatically, even if those keys are in your environment. Missing key keeps local ranking.
 
 Timeout (~1.5 s), invalid scores and service errors preserve local order. No automatic handoff between services. Both connectors have fixture tests, not a comparative benchmark. See [examples](examples/) for a graph traversal and optional external database requests.
 

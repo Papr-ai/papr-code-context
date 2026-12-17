@@ -11,6 +11,8 @@ command -v uv >/dev/null || { curl -LsSf https://astral.sh/uv/install.sh | env U
 up() { docker logs vllm > $W/vllm.log 2>&1 || true; gcloud storage cp -q /var/log/nemo.log $OUT/run.log; gcloud storage cp -q $W/vllm.log $W/cb/nemotron_*.json $OUT/ 2>/dev/null || true; }
 fail() { echo "FAILED: $1" > $W/FAILED; up; gcloud storage cp -q $W/FAILED $OUT/FAILED; shutdown -h now; exit 1; }
 trap up EXIT
+# Progress: push the log every minute so the launcher (and CI) can see where a long run is.
+( while sleep 60; do gcloud storage cp -q /var/log/nemo.log $OUT/run.log >/dev/null 2>&1; done ) &
 for i in $(seq 1 90); do nvidia-smi >/dev/null 2>&1 && break; sleep 10; done
 nvidia-smi || fail "no GPU"
 # Model: pinned NVIDIA revision, public weights, no token. Bench data stays on this VM and the private bucket.
@@ -40,6 +42,7 @@ curl -sf 127.0.0.1:8000/v1/models || fail "vllm did not start"
 # Warm-up so the first timed request isn't a cold start.
 curl -s 127.0.0.1:8000/v1/systemone -H 'Content-Type: application/json' -d '{"model":"nvidia/NVIDIA-Nemotron-3.5-Decision-8B-BF16","state":{"x":"warm"},"questions":{"q":{"type":"noul","instructions":"Is this warm?"}}}'
 R="$W/py/bin/python repo/bench/curation_bench.py cb/data cb/vecs"
+echo "== bench start $(date -u +%T)"
 $R cb/nemotron_accuracy_1.5s.json --rerank nemotron --layout accuracy --timeout 1.5
 $R cb/nemotron_throughput_1.5s.json --rerank nemotron --layout throughput --timeout 1.5
 $R cb/nemotron_accuracy_10s.json --rerank nemotron --layout accuracy --timeout 10
