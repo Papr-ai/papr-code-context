@@ -1,0 +1,36 @@
+name: Change control
+on:
+  pull_request:
+    types: [opened, edited, synchronize, reopened, ready_for_review]
+permissions:
+  contents: read
+jobs:
+  change-control:
+    name: Change control
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: No dependencies or symlinks committed
+        env:
+          BASE: ${{ github.base_ref }}
+        run: |
+          set -e
+          added=$(git diff --diff-filter=A --raw "origin/$BASE...HEAD")
+          deps=$(printf "%s\n" "$added" | awk -F'\t' 'NF>1{print $2}' | grep -E '(^|/)(node_modules|\.venv|venv|__pycache__)(/|$)' || true)
+          links=$(printf "%s\n" "$added" | awk '$2=="120000"{print $NF}')
+          if [ -n "$deps$links" ]; then echo "::error::Dependency folder or symlink committed: $deps $links"; exit 1; fi
+          echo "No dependencies or symlinks: ok"
+      - name: Ticket linked
+        env:
+          BODY: ${{ github.event.pull_request.body }}
+          AUTHOR: ${{ github.event.pull_request.user.login }}
+        run: |
+          if [[ "$AUTHOR" == *"[bot]" ]]; then echo "Bot PR: ok"; exit 0; fi
+          if ! printf "%s" "$BODY" | grep -Eiq "(/issues/[0-9]+|(close[sd]?|fix(e[sd])?|resolve[sd]?|refs?|ticket|issue)[[:space:]]*:?[[:space:]]*#[0-9]+)"; then
+            echo "::error::Link a ticket in the PR description (e.g. \"Ticket: #123\", a GitHub issue in this repo)."
+            exit 1
+          fi
+          echo "Ticket linked: ok"

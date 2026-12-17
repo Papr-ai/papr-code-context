@@ -272,7 +272,8 @@ class Index:
                 changed += 1
             for name in prev.keys() - keep:
                 for table in ("files", "chunks", "seen", "defs"):
-                    db.execute(f"DELETE FROM {table} WHERE path=?", (name,))
+                    # Table names come from the fixed tuple above, never from input.
+                    db.execute(f"DELETE FROM {table} WHERE path=?", (name,))  # nosec B608
             if changed or prev.keys() - keep:
                 # Import edges are cheap to recompute and depend on which files exist: rebuild them whole.
                 db.execute("DELETE FROM edges")

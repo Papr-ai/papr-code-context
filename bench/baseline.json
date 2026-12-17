@@ -1,0 +1,5 @@
+{
+  "_note": "papr-code-context on Curation Bench (50 grep misses + 25 controls). Floor: 41 of 50 misses in the 3 pointers with the decision pass. Tolerance: 1 row below baseline per metric. Change only in a PR that explains why.",
+  "graph": {"miss": {"harness": 45, "top3": 33}, "ctrl": {"harness": 16}},
+  "graph_jev": {"miss": {"harness": 46, "top3": 42}, "ctrl": {"harness": 17, "top3": 16}}
+}
