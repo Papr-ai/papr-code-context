@@ -12,7 +12,9 @@ from pathlib import Path
 
 import numpy as np
 
+from .graph import Definition, Graph, Links, definitions, imports, is_reexport
 from .models import PREFIX, normalize
+from .rank import Lexicon, rank, snippet
 
 SUFFIX = set(
     [
@@ -150,9 +152,21 @@ def source(root, name):
             os.close(fd)
 
 
-def chunks(name, text, model):
-    prefix = f"File: {name}\n"
+BOUNDARY = re.compile(r"^(?:export\s+)?(?:default\s+)?(?:async\s+)?(?:def|class|function|interface|type|enum)\b")
+
+
+def chunks(name, text, model, defs=()):
+    """Line windows of <=1000 tokens that prefer to end at a top-level definition. Each window is prefixed
+    with the path and the enclosing symbols it covers ("File: a.py › Class › method")."""
     lines = text.splitlines(keepends=True)
+    for lo, hi, body in _windows(name, lines, model):
+        names = [d.name if not d.parent else f"{d.parent} › {d.name}" for d in defs if d.l0 >= lo and d.l0 <= hi]
+        head = f"File: {name}" + (" › " + ", ".join(names[:4]) if names else "") + "\n"
+        yield lo, hi, head + body
+
+
+def _windows(name, lines, model):
+    prefix = f"File: {name} › \n"
     i = 0
     for _ in range(64):
         if i >= len(lines):
@@ -162,12 +176,17 @@ def chunks(name, text, model):
         last = []
         while j < len(lines):
             n = len(model.ids(lines[j]))
-            if size + n > 1000 and j > i:
+            if size + n > 900 and j > i:
                 break
             last.append(n)
             size += n
             j += 1
-        yield i + 1, j, prefix + "".join(lines[i:j])
+        if j < len(lines):
+            # Prefer to cut just before a top-level definition in the last third of the window.
+            cut = next((k for k in range(j - 1, i + (j - i) * 2 // 3, -1) if BOUNDARY.match(lines[k])), None)
+            if cut and cut > i:
+                last, j = last[: cut - i], cut
+        yield i + 1, j, "".join(lines[i:j])
         if j >= len(lines):
             break
         k = j
@@ -193,7 +212,7 @@ class Index:
             raise PermissionError("Use an owner-only cache")
         st = self.root.stat()
         key = digest(
-            f"{self.root}:{st.st_dev}:{st.st_ino}:{model.identity}:{model.dim}:{PREFIX}:lines-v1"
+            f"{self.root}:{st.st_dev}:{st.st_ino}:{model.identity}:{model.dim}:{PREFIX}:ast-v2"
         )
         self.path = target / (key + ".sqlite3")
 
@@ -221,7 +240,10 @@ class Index:
             db.executescript("""CREATE TABLE IF NOT EXISTS files(path TEXT PRIMARY KEY,sha TEXT);
             CREATE TABLE IF NOT EXISTS chunks(path TEXT,start INT,end INT,v BLOB,PRIMARY KEY(path,start));
             CREATE TABLE IF NOT EXISTS seen(session TEXT,path TEXT,sha TEXT,t INT,PRIMARY KEY(session,path));
-            CREATE TABLE IF NOT EXISTS build(n INT);""")
+            CREATE TABLE IF NOT EXISTS build(n INT);
+            CREATE TABLE IF NOT EXISTS defs(path TEXT,name TEXT,kind TEXT,parent TEXT,l0 INT,l1 INT);
+            CREATE INDEX IF NOT EXISTS defs_name ON defs(name);
+            CREATE TABLE IF NOT EXISTS edges(src TEXT,dst TEXT,kind TEXT,PRIMARY KEY(src,dst,kind));""")
             db.execute("BEGIN IMMEDIATE")
             prev = dict(db.execute("SELECT * FROM files"))
             keep = set()
@@ -234,7 +256,13 @@ class Index:
                 if prev.get(name) == sha:
                     continue
                 db.execute("DELETE FROM chunks WHERE path=?", (name,))
-                for start, end, doc in chunks(name, text, self.model):
+                db.execute("DELETE FROM defs WHERE path=?", (name,))
+                found = [d for ds in definitions({name: text}).values() for d in ds]
+                db.executemany(
+                    "INSERT INTO defs VALUES (?,?,?,?,?,?)",
+                    [(d.path, d.name, d.kind, d.parent, d.l0, d.l1) for d in found],
+                )
+                for start, end, doc in chunks(name, text, self.model, found):
                     v = normalize(self.model.embed(doc), self.model.dim)
                     db.execute(
                         "INSERT INTO chunks VALUES (?,?,?,?)",
@@ -243,8 +271,20 @@ class Index:
                 db.execute("INSERT OR REPLACE INTO files VALUES (?,?)", (name, sha))
                 changed += 1
             for name in prev.keys() - keep:
-                for table in ("files", "chunks", "seen"):
+                for table in ("files", "chunks", "seen", "defs"):
                     db.execute(f"DELETE FROM {table} WHERE path=?", (name,))
+            if changed or prev.keys() - keep:
+                # Import edges are cheap to recompute and depend on which files exist: rebuild them whole.
+                db.execute("DELETE FROM edges")
+                live = {n: source(self.root, n) or "" for n in keep}
+                db.executemany(
+                    "INSERT OR IGNORE INTO edges VALUES (?,?,'imports')",
+                    [(a, b) for a, bs in imports(live).items() for b in bs],
+                )
+                db.executemany(
+                    "INSERT OR IGNORE INTO edges VALUES (?,?,'reexport')",
+                    [(n, n) for n, t in live.items() if is_reexport(n, t)],
+                )
             db.execute("DELETE FROM build")
             db.execute("INSERT INTO build VALUES (?)", (len(keep),))
             return {"indexed": len(keep), "changed": changed, "removed": len(prev.keys() - keep)}
@@ -262,10 +302,29 @@ class Index:
                 [(digest(session), now, p) for p in names],
             )
 
-    def search(self, query, *, limit=3, session=None, ranker=None):
+    def _graph(self, db):
+        defs = {}
+        for path, name, kind, parent, l0, l1 in db.execute("SELECT path,name,kind,parent,l0,l1 FROM defs"):
+            defs.setdefault(name, []).append(Definition(path, l0, l1, name, kind, parent))
+        edges, reexports = {}, set()
+        for a, b, kind in db.execute("SELECT src,dst,kind FROM edges"):
+            if kind == "reexport":
+                reexports.add(a)
+            else:
+                edges.setdefault(a, set()).add(b)
+        graph = Graph.__new__(Graph)
+        graph.defs, graph.links = defs, Links(edges, reexports)
+        return graph
+
+    def search(self, query, *, limit=3, session=None, ranker=None, request="", command="", pattern="",
+               grep_hits=()):
+        """Up to 3 pointers (papr-embed top 20 re-ranked by the code graph, then by the decision model when one is
+        configured) plus up to 2 "also check" files semantic search could not reach. No score cutoff: the order is
+        the signal. `request` is the user's message this turn; it sharpens both the embedding and the decision."""
         query = " ".join(query.split())[:1800]
         if len(query) < 3:
             raise ValueError("Provide a specific query")
+        embed_text = query + ("\n" + " ".join(request.split())[:1200] if request.strip() else "")
         with closing(self.connect()) as db:
             db.execute("BEGIN")
             if not db.execute("SELECT n FROM build").fetchone():
@@ -280,39 +339,58 @@ class Index:
                 if session
                 else {}
             )
-            q = normalize(self.model.embed(query, query=True), self.model.dim)
+            q = normalize(self.model.embed(embed_text, query=True), self.model.dim)
             best = {}
             for name, lo, hi, data, sha in db.execute(
                 "SELECT path,start,end,v,sha FROM chunks JOIN files USING(path)"
             ):
-                if seen.get(name) == sha:
-                    continue
                 score = float(q @ np.frombuffer(data, dtype="<f4"))
                 if name not in best or score > best[name]["score"]:
-                    best[name] = {
-                        "path": name,
-                        "start": lo,
-                        "end": hi,
-                        "score": score,
-                        "sha": sha,
-                    }
+                    best[name] = {"path": name, "start": lo, "end": hi, "score": score, "sha": sha}
+            graph = self._graph(db)
+            shas = dict(db.execute("SELECT path,sha FROM files"))
         live = set(tracked(self.root))
-        picks = []
+        texts, hits = {}, []
         for item in sorted(best.values(), key=lambda r: (-r["score"], r["path"])):
             name = item["path"]
             text = source(self.root, name) if name in live else None
             if not text or digest(text) != item.pop("sha"):
                 continue
-            if ranker and ranker.snippets:
-                item["snippet"] = "\n".join(text.splitlines()[item["start"] - 1 : item["end"]])[
-                    :300
-                ]
-            picks.append(item)
-            if len(picks) == 20:
+            texts[name] = text
+            hits.append(item)
+            if len(hits) == 20:
                 break
-        status = "local"
-        if ranker and len(picks) > 1:
-            picks, status = ranker.order(query, picks)
-        for hit in picks:
-            hit.pop("snippet", None)
-        return {"ranking": status, "files": picks[: min(3, max(1, limit))]}
+        # Lexical + link sources read the current tracked source (capped like Papr Work: 3,000 files).
+        for name in list(shas)[:3000]:
+            if name not in texts and name in live:
+                text = source(self.root, name)
+                if text and digest(text) == shas[name]:
+                    texts[name] = text
+        ranked = rank(texts, hits, query=query, command=command, pattern=pattern, grep_hits=grep_hits,
+                      graph=graph, lexicon=Lexicon(texts))
+        pointers, status = ranked["pointers"], "graph"
+        if ranker and len(ranked["pool"]) > 1:
+            lines = {h["path"]: (h["start"], h["end"]) for h in hits}
+            pool = [{**h, "snippet": snippet(texts.get(h["path"], ""), lines.get(h["path"]))} for h in ranked["pool"]]
+            ordered, status = ranker.order(query, pool, request=request, command=command)
+            if status != "local:fallback":
+                pointers = ordered
+        span = {h["path"]: (h["start"], h["end"]) for h in hits}
+
+        def out(h):
+            d = h.get("def")
+            lo, hi = (d.l0, d.l1) if d else span.get(h["path"], (1, 1))
+            row = {"path": h["path"], "start": lo, "end": hi, "why": h.get("why", [])}
+            if d:
+                row["symbol"] = d.name if not d.parent else f"{d.parent}.{d.name}"
+            if "decision" in h:
+                row["decision"] = h["decision"]
+            return row
+
+        fresh = [h for h in pointers if seen.get(h["path"]) != shas.get(h["path"])]
+        also = [h for h in ranked["also_check"] if seen.get(h["path"]) != shas.get(h["path"])]
+        return {
+            "ranking": status,
+            "files": [out(h) for h in fresh[: min(3, max(1, limit))]],
+            "also_check": [out(h) for h in also],
+        }

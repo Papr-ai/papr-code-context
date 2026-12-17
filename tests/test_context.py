@@ -115,7 +115,14 @@ def test_hook(ctx):
     handle(
         {**e, "session_id": "b", "tool_name": "Read", "tool_input": {"file_path": "bill.py"}}, ctx
     )
-    assert not handle({**e, "session_id": "b"}, ctx)
+    # No fixed cutoff: the order is the signal. A file the agent already read is never repeated.
+    out = handle({**e, "session_id": "b"}, ctx)["hookSpecificOutput"]["additionalContext"]
+    assert "bill.py" not in out and "time.ts" in out
+    # Scoped searches and unknown responses stay silent; repo-wide hits also get pointers unless fire="miss".
+    hit = {**e, "session_id": "c", "tool_response": {"numFiles": 1, "filenames": ["time.ts"]}}
+    assert not handle(hit, ctx, fire="miss")
+    assert "bill.py" in handle(hit, ctx)["hookSpecificOutput"]["additionalContext"]
+    assert not handle({**e, "session_id": "d", "tool_response": {"error": "x"}}, ctx)
 
 
 @pytest.mark.parametrize("provider", ["jev", "nemotron"])
@@ -128,7 +135,7 @@ def test_opt_in(ctx, provider, monkeypatch):
     ctx.refresh(consent=True)
 
     async def score(payload):
-        assert payload["state"]["candidates"] == {"c0": "bill.py", "c1": "time.ts"}
+        assert [v.split("\n")[0] for v in payload["state"]["candidates"].values()] == ["bill.py", "time.ts"]
         assert len(payload["questions"]) == 2
         return {"c0": {"noul": 0.1}, "c1": {"noul": 0.9}}
 
@@ -213,10 +220,17 @@ def test_replaced_worktree(ctx):
 def test_no_implicit_remote(monkeypatch):
     from papr_code_context.client import decisions
 
+    monkeypatch.delenv("PAPR_API_KEY", raising=False)
     monkeypatch.setenv("TYPESAFE_API_KEY", "irrelevant")
     assert decisions({}) is None
+    assert decisions({"rerank": {"provider": "auto"}}) is None  # no recorded consent
+    assert decisions({"rerank": {"provider": "auto", "consent": True}}).provider == "jev"
+    monkeypatch.setenv("PAPR_API_KEY", "irrelevant")
+    assert decisions({"rerank": {"provider": "auto", "consent": True}}).provider == "papr"
+    monkeypatch.delenv("PAPR_API_KEY")
     monkeypatch.delenv("TYPESAFE_API_KEY")
     assert decisions({"rerank": {"provider": "jev", "consent": True}}) is None
+    assert decisions({"rerank": {"provider": "auto", "consent": True}}) is None
     with pytest.raises(ValueError):
         Decisions(provider="nemotron", consent=True, snippets="false")
 

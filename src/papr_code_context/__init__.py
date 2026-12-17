@@ -11,6 +11,8 @@ _EXPORTS = {
     "Large": "models",
     "Index": "index",
     "Decisions": "decisions",
+    "Graph": "graph",
+    "rank": "rank",
 }
 __all__ = list(_EXPORTS)
 

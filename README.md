@@ -3,16 +3,39 @@
 **Find the file a literal search missed.** A developer preview for trusted Git repositories on macOS and Linux. Use it as a Python library, a Claude Code `PostToolUse` hook, or a read-only MCP server. No account, separate CLI or hosted database required.
 
 ```text
-Grep finds a match  →  no extra output
-Grep misses         →  up to three paths and line ranges, skipping recent reads
-MCP code_search     →  ask explicitly, even if your agent doesn't support hooks
+Scoped grep (a file, a glob)   →  no extra output
+Repo-wide grep, hit or miss    →  3 pointers (path:lines + symbol + why) and up to 2 "also check" files
+MCP code_search                →  ask explicitly, even if your agent doesn't support hooks
 ```
 
-This is a standalone implementation of the [Papr Work](https://github.com/Papr-ai/paprwork) retrieval pattern. It doesn't include the full desktop graph or watch files in the background. It's neither a coding LLM nor a training service.
+This is the [Papr Work](https://github.com/Papr-ai/paprwork) code-search harness as a standalone package:
+
+| Stage | What it does |
+|---|---|
+| **papr-embed-code** | 0.6B INT8 on CPU (4B optional). Chunks end at function/class boundaries and carry `File: path › Class › def`. The query is the grep pattern as words + the user's latest message. |
+| **Code graph** | tree-sitter (Python, TypeScript, TSX, JavaScript; regex fallback incl. Go) → definitions with line ranges, imports, re-export links. Stored in the same SQLite file as the vectors. |
+| **Fusion (v1.1)** | papr-embed finds the area; files that define a searched symbol or link to strong hits move up. Tests, docs and re-export files never rank. |
+| **Also check (v2)** | Up to 2 files semantic search couldn't reach: exact words (BM25), files the command names and what they load, definitions + callers, SQL table users, doc → code mentions. Weighted reciprocal-rank fusion; it adds, never removes. |
+| **Decision (v2.1)** | One call scores the top 20 against the user's request; its top 3 become the pointers. Jev (Papr or TypeSafe) or NVIDIA Nemotron Decision 8B on your own machine. Over 1.5 s or any error → the graph's order. **No score cutoff**: a fixed 0.7 threshold hid the needed file in 31 of 50 grep misses. |
+
+### Curation Bench (50 real grep misses + 25 controls from Papr Work sessions)
+
+Same rows, same chunk vectors and the same writer queries as Papr Work's CI gate. Needed file …
+
+| Arm | in semantic top 10 | in top 10 + pointers + also check | **in the 3 pointers** | ranked first |
+|---|---|---|---|---|
+| papr-embed alone (v0.1 of this package) | 42 / 50 | 42 | 34 | 18 |
+| + code graph + also check (no decision model) | 42 | 45 | 33 | 18 |
+| **+ Jev decision (default when a key is set)** | 42 | **46** | **42** | **33** |
+| Papr Work TypeScript reference, + Jev | 42 | 46 | 41 | 30 |
+
+Controls (grep already found it): 16 → 17 of 25 in the harness, 14 → 16 in the 3 pointers: nothing that worked got worse. tree-sitter and the regex parser score the same here; tree-sitter adds methods' classes and arrow functions for the chunk headers. Jev p50 0.33 s, p90 0.44 s, 0 fallbacks. The dataset contains private source, so it stays in a private bucket; `bench/curation_bench.py` is the runner. Not yet measured: this package's AST chunker (the bench uses the desktop chunk vectors) and Nemotron on this set.
+
+It's neither a coding LLM nor a training service, and it doesn't watch files in the background.
 
 ## Try the public example first
 
-From a checkout of this repository, in a fresh Python 3.11 or 3.12 environment, install `python -m pip install '.[mcp]'`. Alternatively install the wheel from [Releases](https://github.com/Papr-ai/papr-code-context/releases) with the `mcp` extra. No PyPI release is assumed. Use a trusted interpreter outside the repo you intend to search.
+From a checkout of this repository, in a fresh Python 3.11 or 3.12 environment, install `python -m pip install '.[mcp,graph]'`. Alternatively install the wheel from [Releases](https://github.com/Papr-ai/papr-code-context/releases) with the `mcp` extra. No PyPI release is assumed. Use a trusted interpreter outside the repo you intend to search.
 
 To use the published wheel with MCP, in a fresh environment:
 
@@ -46,7 +69,7 @@ print(configured().search('where are invoices reconciled?'))
 print(json.dumps(integrations(), indent=2))
 ```
 
-Copy only the `hooks` section into your **user-controlled** Claude Code settings, merging with existing hooks. The command uses your current environment's Python in isolated mode. Restart the client and check its hooks list. Only an unrestricted, zero-result built-in `Grep` at the exact configured root can add context. It ignores shell `rg`, scoped searches, unknown responses and successful matches. `Read` records the file for that session. A missed search starts a fresh process, so expect cold-start overhead. It does not read chat history. Library callers can pass a request to `hook.handle` if they have permission.
+Copy only the `hooks` section into your **user-controlled** Claude Code settings, merging with existing hooks. The command uses your current environment's Python in isolated mode. Restart the client and check its hooks list. Only an unrestricted built-in `Grep` at the exact configured root can add context (by default with or without matches; `fire: "miss"` limits it to zero results). It ignores shell `rg`, scoped searches and unknown responses. `Read` records the file for that session. A missed search starts a fresh process, so expect cold-start overhead. With `use_request` on it reads the newest user message from the session transcript Claude Code passes to the hook; nothing else from chat history. Library callers can pass a request to `hook.handle` if they have permission.
 
 Alternatively merge the `mcpServers` section into a trusted MCP client supporting that shape, and enable it **only for that project**. `code_search(query, limit=3)` accepts no path or indexing instruction. A connected agent can query the configured repo even if started elsewhere. The client may send returned paths to its own model. Keep this in mind before using a cloud agent. The two integrations are independent; start with one.
 
@@ -54,18 +77,31 @@ Settings: `~/.config/papr-code-context/settings.json` (owner-only). Setup won't 
 
 ### What stays local
 
-- Default: no reranker, telemetry, new service, upload, or training. The library reads eligible tracked source in the working tree, including modified files. It excludes ignored, hidden, untracked, symlinked, multiply linked and over-256 KiB files, generated directories, non-ASCII/unsupported paths and common credential names. This is **not** secret detection. Use only repositories you are authorized to index.
-- A private cache at `~/.cache/papr-code-context` stores paths, hashes, ranges, vectors and hashed session IDs, not source or prompts. Treat embeddings as sensitive. Separate worktrees, model profiles and preprocessing versions have separate caches. A maximum of 64 overlapping windows per file; very long lines are truncated. A missing/expired index never triggers a download. MCP reports a status; optional hooks fail silently.
+- No telemetry, upload or training. The only network call is the decision pass you configured (`rerank`); `rerank=None` keeps everything local. The library reads eligible tracked source in the working tree, including modified files. It excludes ignored, hidden, untracked, symlinked, multiply linked and over-256 KiB files, generated directories, non-ASCII/unsupported paths and common credential names. This is **not** secret detection. Use only repositories you are authorized to index.
+- A private cache at `~/.cache/papr-code-context` stores paths, hashes, ranges, vectors, definition names with line ranges, import edges and hashed session IDs, not source or prompts. Treat embeddings as sensitive. Separate worktrees, model profiles and preprocessing versions have separate caches. Up to 64 windows per file (≤ 900 tokens, preferring to end at a top-level definition); very long lines are truncated. A missing/expired index never triggers a download. MCP reports a status; optional hooks fail silently.
 - The default profile uses 0.6B INT8 ONNX, EOS, last-token pooling, L2 normalization and 1,024 dimensions. Documents start with the path, not a query instruction. Only queries receive `code_query`. The small demo is not a quality benchmark.
+
+### Options and our defaults
+
+`setup(root, folder, consent=True, rerank="auto", fire="repo_wide", use_request=True)`
+
+| Setting | Our default (best on the bench) | Alternatives |
+|---|---|---|
+| `rerank` | `"auto"`: Jev via Papr if `PAPR_API_KEY` is set, else TypeSafe Jev if `TYPESAFE_API_KEY` is set, else local | `None` (nothing leaves the machine), `"nemotron"` (your loopback server), `"jev"`, `"papr"` |
+| `fire` | `"repo_wide"`: every unscoped grep, hit or miss | `"miss"`: only when grep found nothing |
+| `use_request` | `True`: read the newest user message from the Claude Code transcript (read-only, tail only) | `False`: the grep pattern alone (35 vs 44 of 50 misses recovered) |
+| graph parser | tree-sitter when `.[graph]` is installed | regex fallback, no extra dependency |
+
+With `consent=True` you approve indexing **and**, when a decision service is configured, sending the query, the user's latest message, the grep command, up to 20 relative paths and 900-character snippets to it.
 
 ### Optional 4B and decision models
 
 For [4B](https://huggingface.co/papr-ai/papr-embed-code-1-4b/tree/1c7d4003c610eea8310ac2f7966db3650a2f4dd3) install `.[large]`, separately provision the pinned Sentence Transformers snapshot (about 16.1 GB of weight files) on suitable hardware, then use `setup(root, folder4, consent=True, profile='4b', config=other_config)` with a different settings path. This 2,560-dimensional path is experimental. It is **not** a FastEmbed alias. No automatic fallback or model download.
 
-Optional reranking is off. Add **one** `rerank` object to private settings only after approving the service. The service gets the query and up to 20 relative paths. Setting `snippets: true` additionally sends up to 300 characters per candidate. Only trust services permitted to receive those fields. Never commit a key.
+A decision service gets the query, the user's latest message, the grep command and up to 20 relative paths with 900-character snippets (`"snippets": false` sends paths only, which scores lower). Only trust services permitted to receive those fields. Never commit a key.
 
 - Local server: `"rerank": {"provider":"nemotron","consent":true,"port":8000}`. Supply your own [Nemotron 3.5 Decision 8B](https://huggingface.co/nvidia/NVIDIA-Nemotron-3.5-Decision-8B-BF16) server on `127.0.0.1` supporting `/v1/systemone`. Set `model` to your served alias if needed. This does not install NVIDIA weights, verify the server's privacy or promise Mac compatibility.
-- Remote: `"rerank": {"provider":"jev","consent":true}` and supply `TYPESAFE_API_KEY` through your host's secret store. This option sends data to TypeSafe. Missing key keeps local ranking.
+- Remote: `"rerank": {"provider":"jev","consent":true}` with `TYPESAFE_API_KEY`, or `"papr"` with `PAPR_API_KEY` (same Jev model through the Papr memory server). Missing key keeps local ranking.
 
 Timeout (~1.5 s), invalid scores and service errors preserve local order. No automatic handoff between services. Both connectors have fixture tests, not a comparative benchmark. See [examples](examples/) for a graph traversal and optional external database requests.
 
