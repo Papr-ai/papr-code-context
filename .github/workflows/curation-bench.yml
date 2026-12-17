@@ -1,0 +1,99 @@
+# Curation Bench gate for papr-code-context: 75 replayed greps from Papr Work sessions (50 misses + 25 controls).
+# The dataset holds private source, so it lives in a private bucket, read through workload identity (same service
+# account as Papr Work's gate, repo-scoped binding). Only the summary table is posted; per-row results stay in the
+# bucket. Vectors are keyed on the model revision + this package's chunk output: a chunker change needs a GPU rebuild
+# (Papr Work's launch_gpu.sh, ~1 h on a spot L4) before the gate can run.
+name: Curation Bench
+on:
+  pull_request:
+    branches: [main]
+    paths: ["src/**", "bench/**", "pyproject.toml", ".github/workflows/curation-bench.yml"]
+  push:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: read
+  id-token: write
+  pull-requests: write
+concurrency:
+  group: curation-bench-${{ github.ref }}
+  cancel-in-progress: true
+env:
+  MODEL_REV: 4596a3478f5bc1898d9fae1afad200201ca741e1
+jobs:
+  bench:
+    name: Curation Bench
+    # Forks get no cloud credentials: the gate runs on branches of this repo only.
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install -q '.[graph]' tokenizers numpy huggingface_hub
+      - uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ vars.GCP_WIF_PROVIDER }}
+          service_account: ${{ vars.GCP_BENCH_SA }}
+      - uses: google-github-actions/setup-gcloud@v2
+      - name: Data + chunk key
+        id: key
+        env:
+          BENCH: ${{ vars.BENCH_PREFIX }}
+        run: |
+          mkdir -p cb/data cb/vecs
+          gcloud storage cp -q "$BENCH/dataset/v1/*" cb/data/
+          TOK=$(python -c "from huggingface_hub import hf_hub_download as d; print(d('papr-ai/papr-embed-code-1-0.6b','tokenizer.json',revision='$MODEL_REV'))")
+          SHA=$(python bench/export_chunks.py cb/data "$TOK" | python -c "import json,sys; print(json.load(sys.stdin)['sha'])")
+          echo "key=${MODEL_REV:0:12}-pcc-$SHA" >> "$GITHUB_OUTPUT"
+          echo "Vectors key: \`${MODEL_REV:0:12}-pcc-$SHA\`" >> "$GITHUB_STEP_SUMMARY"
+      - name: Vectors
+        env:
+          BENCH: ${{ vars.BENCH_PREFIX }}
+          KEY: ${{ steps.key.outputs.key }}
+        run: |
+          P="$BENCH/vectors/$KEY"
+          if ! gcloud storage ls "$P/out/v10_int8/DONE" >/dev/null 2>&1; then
+            echo "::error::No vectors for $KEY: the chunker or model changed. Upload cb/data/chunks.jsonl.gz to $KEY/data and run the GPU rebuild (Papr Work scripts/curation-bench/launch_gpu.sh), then re-run."
+            exit 1
+          fi
+          gcloud storage cp -q "$P/out/v10_int8/*" cb/vecs/
+      - name: Graph arm (no decision model)
+        run: python bench/curation_bench.py cb/data cb/vecs cb/graph.json
+      # Decision arm = the open, keyless option (NVIDIA Nemotron 3.5 Decision 8B, throughput layout, 3 s budget), served by vLLM on a spot L4 that this job
+      # starts and deletes. Needs no API key. Runs on push to main and on demand (it costs ~15 GPU-minutes).
+      - name: Decision arm (Nemotron on a GPU)
+        if: github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'bench-gpu')
+        env:
+          BENCH: ${{ vars.BENCH_PREFIX }}
+          KEY: ${{ steps.key.outputs.key }}
+        run: |
+          RUN=pcc-ci-${{ github.run_id }}
+          bash bench/gpu/launch_nemotron.sh "$BENCH" "$RUN" "${{ github.sha }}" "$KEY" "throughput:3"
+          gcloud storage cp -q "$BENCH/runs/$RUN/nemotron_throughput_3s.json" cb/graph_nemotron.json
+      - name: Gate
+        id: gate
+        run: |
+          set +e
+          { echo "## Curation Bench (papr-code-context)"; echo; echo "### Graph"
+            python bench/gate.py cb/graph.json --arm graph; G=$?
+            J=0
+            if [ -f cb/graph_nemotron.json ]; then echo; echo "### Graph + Nemotron (opt-in)"; python bench/gate.py cb/graph_nemotron.json --arm graph_nemotron; J=$?; fi
+            echo; echo "Tolerance: 1 row below bench/baseline.json."
+          } > cb/report.md
+          cat cb/report.md >> "$GITHUB_STEP_SUMMARY"
+          exit $(( G || J ))
+      - name: Keep the evidence (private bucket)
+        if: always()
+        env:
+          BENCH: ${{ vars.BENCH_PREFIX }}
+        run: gcloud storage cp -q cb/*.json cb/report.md "$BENCH/runs/pcc-${{ github.run_id }}/" 2>/dev/null || true
+      - name: Comment on the PR
+        if: always() && github.event_name == 'pull_request' && hashFiles('cb/report.md') != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh pr comment ${{ github.event.pull_request.number }} -R ${{ github.repository }} --body-file cb/report.md --edit-last || gh pr comment ${{ github.event.pull_request.number }} -R ${{ github.repository }} --body-file cb/report.md

@@ -1,0 +1,12 @@
+# Default rules, plus an allowlist for public, non-secret identifiers that look like keys:
+# pinned Hugging Face revisions (40-hex commit ids) and sha256 file pins in models.py.
+[extend]
+useDefault = true
+
+[allowlist]
+description = "Public model revisions and file hashes"
+regexTarget = "line"
+regexes = [
+  '''^REV4? = "[0-9a-f]{40}"$''',
+  '''"[0-9a-f]{64}",?$''',
+]
