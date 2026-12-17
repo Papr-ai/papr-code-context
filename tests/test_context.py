@@ -217,22 +217,48 @@ def test_replaced_worktree(ctx):
         ctx.search("invoice")
 
 
-def test_no_implicit_remote(monkeypatch):
-    from papr_code_context.client import decisions
+def test_no_implicit_remote(monkeypatch, tmp_path):
+    from papr_code_context import client
+    from papr_code_context import decisions as dmod
 
-    monkeypatch.delenv("PAPR_API_KEY", raising=False)
+    # "auto" never picks a hosted service, even when keys are in the environment.
     monkeypatch.setenv("TYPESAFE_API_KEY", "irrelevant")
-    assert decisions({}) is None
-    assert decisions({"rerank": {"provider": "auto"}}) is None  # no recorded consent
-    assert decisions({"rerank": {"provider": "auto", "consent": True}}).provider == "jev"
     monkeypatch.setenv("PAPR_API_KEY", "irrelevant")
-    assert decisions({"rerank": {"provider": "auto", "consent": True}}).provider == "papr"
-    monkeypatch.delenv("PAPR_API_KEY")
+    monkeypatch.setattr(client, "find_nemotron", lambda: None)
+    assert client.decisions({}) is None
+    assert client.decisions({"rerank": {"provider": "auto"}}) is None  # no recorded consent
+    assert client.decisions({"rerank": {"provider": "auto", "consent": True}}) is None
+    monkeypatch.setattr(client, "find_nemotron", lambda: 8080)
+    d = client.decisions({"rerank": {"provider": "auto", "consent": True}})
+    assert d.provider == "nemotron" and d.url == "http://127.0.0.1:8080/v1/systemone" and not d.headers
+    # Jev only when chosen, and only with the user's own key.
+    assert client.decisions({"rerank": {"provider": "jev", "consent": True}}).provider == "jev"
     monkeypatch.delenv("TYPESAFE_API_KEY")
-    assert decisions({"rerank": {"provider": "jev", "consent": True}}) is None
-    assert decisions({"rerank": {"provider": "auto", "consent": True}}) is None
+    assert client.decisions({"rerank": {"provider": "jev", "consent": True}}) is None
     with pytest.raises(ValueError):
         Decisions(provider="nemotron", consent=True, snippets="false")
+    with pytest.raises(ValueError):
+        Decisions(provider="nemotron", consent=True, layout="fast")
+    p = Decisions(provider="nemotron", consent=True, layout="throughput").payload("q", [{"path": "a"}])
+    assert p["read_kwargs"] == {"decision_attention_layout": "state_sees_no_questions"}
+    assert "read_kwargs" not in Decisions(provider="nemotron", consent=True).payload("q", [{"path": "a"}])
+    # Probe: nothing listening -> None, and the answer is cached (no second probe).
+    calls = []
+    monkeypatch.setattr(dmod, "_get", lambda *a: calls.append(a) or (_ for _ in ()).throw(OSError()))
+    assert dmod.find_nemotron(cache=tmp_path) is None and len(calls) == 2
+    assert dmod.find_nemotron(cache=tmp_path) is None and len(calls) == 2
+
+
+def test_probe_only_trusts_a_decision_model(monkeypatch, tmp_path):
+    import json
+
+    from papr_code_context import decisions as dmod
+
+    other = json.dumps({"data": [{"id": "llama-3-chat"}]}).encode()
+    nemo = json.dumps({"data": [{"id": "nvidia/NVIDIA-Nemotron-3.5-Decision-8B-BF16"}]}).encode()
+    monkeypatch.setattr(dmod, "_get", lambda port, *a: (True, other if port == 8080 else nemo))
+    assert dmod.find_nemotron(cache=tmp_path) == 8000
+    assert oct((tmp_path / "nemotron.json").stat().st_mode & 0o777) == "0o600"
 
 
 def test_key_filter_does_not_skip_its_own_source(tmp_path):

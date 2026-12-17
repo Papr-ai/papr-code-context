@@ -53,6 +53,9 @@ def main():
     ap.add_argument("--rerank", default="none")
     ap.add_argument("--no-tree-sitter", action="store_true")
     ap.add_argument("--query", default="writer")
+    ap.add_argument("--port", type=int, default=8000, help="Nemotron server port (127.0.0.1)")
+    ap.add_argument("--layout", default=None, help="Nemotron attention layout: accuracy or throughput")
+    ap.add_argument("--timeout", type=float, default=1.5, help="decision budget in seconds (product: 1.5)")
     a = ap.parse_args()
     S = json.load(open(os.path.join(a.data, "set.json")))
     snaps = json.load(open(os.path.join(a.data, "snapshots.json")))
@@ -72,8 +75,11 @@ def main():
         rows_of.setdefault(b, []).append(i)
     ranker = None
     if a.rerank != "none":
-        key = {"jev": os.environ.get("TYPESAFE_API_KEY"), "papr": os.environ.get("PAPR_API_KEY")}.get(a.rerank)
-        ranker = Decisions(provider=a.rerank, consent=True, key=key)
+        if a.rerank == "nemotron":
+            ranker = Decisions(provider="nemotron", consent=True, port=a.port, layout=a.layout, timeout=a.timeout)
+        else:
+            key = {"jev": os.environ.get("TYPESAFE_API_KEY"), "papr": os.environ.get("PAPR_API_KEY")}.get(a.rerank)
+            ranker = Decisions(provider=a.rerank, consent=True, key=key, timeout=a.timeout)
     out, ms, fallbacks, t0 = [], [], 0, time.time()
     for g in ("miss", "ctrl"):
         for r in S[g]:
@@ -129,7 +135,7 @@ def main():
         s = sorted(ms)
         jev = {"calls": len(s), "fallbacks": fallbacks, "p50": round(statistics.median(s)),
                "p90": round(s[int(len(s) * 0.9)])}
-    meta = {"summary": summary, "rerank": a.rerank, "tree_sitter": not a.no_tree_sitter, "decision": jev,
+    meta = {"summary": summary, "rerank": a.rerank, "layout": a.layout, "timeout": a.timeout, "tree_sitter": not a.no_tree_sitter, "decision": jev,
             "seconds": round(time.time() - t0)}
     json.dump({**meta, "rows": out}, open(a.out, "w"), indent=1)
     print(json.dumps(meta))

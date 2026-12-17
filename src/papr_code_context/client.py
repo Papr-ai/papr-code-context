@@ -6,7 +6,7 @@ import shlex
 import sys
 from pathlib import Path
 
-from .decisions import Decisions
+from .decisions import Decisions, find_nemotron
 from .index import Index, repo
 from .models import Large, Local, verify_small
 
@@ -15,12 +15,12 @@ def setup(root, model_dir, *, consent=False, profile="0.6b", config=None, rerank
           use_request=True):
     """Index one trusted worktree and write private settings.
 
-    Our defaults are what scored best on Curation Bench: pointers on every repo-wide grep (fire="repo_wide"), the
-    user's latest message as part of the query (use_request=True) and a decision pass over the top 20
-    (rerank="auto": Jev through Papr if PAPR_API_KEY is set, else TypeSafe Jev if TYPESAFE_API_KEY is set, else
-    local graph ranking). consent=True covers indexing AND sending the query, the user's message, up to 20 paths
-    and 900-character snippets to that service. Pass rerank=None for fully local, or "nemotron" for your own
-    loopback NVIDIA server.
+    Defaults: pointers on every repo-wide grep (fire="repo_wide"), the user's latest message as part of the query
+    (use_request=True) and a decision pass over the top 20 with rerank="auto": NVIDIA Nemotron 3.5 Decision 8B if
+    you run it on 127.0.0.1, else the local graph order. "auto" never calls a hosted service and needs no key.
+    rerank="jev" (your own TYPESAFE_API_KEY) or "papr" (your own PAPR_API_KEY) are opt-in; with them,
+    consent=True also covers sending the query, your latest message, up to 20 paths and 900-character snippets.
+    rerank=None turns the decision pass off.
     """
     if consent is not True:
         raise PermissionError("Select a specific repository and confirm indexing")
@@ -92,13 +92,16 @@ def decisions(data):
     options = dict(data["rerank"])
     provider = options.get("provider")
     if provider == "auto":
-        if os.environ.get("PAPR_API_KEY"):
-            provider = "papr"
-        elif os.environ.get("TYPESAFE_API_KEY"):
-            provider = "jev"
-        else:
+        # Open model on your own machine, or nothing. Never a hosted service, never a key we provide.
+        port = find_nemotron()
+        if port is None:
             return None
-    options["provider"] = provider
+        options.update(provider="nemotron", port=port)
+    elif provider == "nemotron" and "port" not in options:
+        port = find_nemotron()
+        if port is None:
+            return None
+        options["port"] = port
     if provider in ("jev", "papr"):
         options["key"] = os.environ.get("TYPESAFE_API_KEY" if provider == "jev" else "PAPR_API_KEY")
         if not options["key"]:
