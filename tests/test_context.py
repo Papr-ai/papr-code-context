@@ -229,8 +229,10 @@ def test_no_implicit_remote(monkeypatch, tmp_path):
     assert client.decisions({"rerank": {"provider": "auto"}}) is None  # no recorded consent
     assert client.decisions({"rerank": {"provider": "auto", "consent": True}}) is None
     monkeypatch.setattr(client, "find_nemotron", lambda: 8080)
-    d = client.decisions({"rerank": {"provider": "auto", "consent": True}})
+    assert client.decisions({"rerank": {"provider": "auto", "consent": True}}) is None  # graph order by default
+    d = client.decisions({"rerank": {"provider": "nemotron", "consent": True}})
     assert d.provider == "nemotron" and d.url == "http://127.0.0.1:8080/v1/systemone" and not d.headers
+    assert d.layout == "throughput" and d.timeout == 3.0
     # Jev only when chosen, and only with the user's own key.
     assert client.decisions({"rerank": {"provider": "jev", "consent": True}}).provider == "jev"
     monkeypatch.delenv("TYPESAFE_API_KEY")
@@ -241,7 +243,8 @@ def test_no_implicit_remote(monkeypatch, tmp_path):
         Decisions(provider="nemotron", consent=True, layout="fast")
     p = Decisions(provider="nemotron", consent=True, layout="throughput").payload("q", [{"path": "a"}])
     assert p["read_kwargs"] == {"decision_attention_layout": "state_sees_no_questions"}
-    assert "read_kwargs" not in Decisions(provider="nemotron", consent=True).payload("q", [{"path": "a"}])
+    assert Decisions(provider="nemotron", consent=True, layout="accuracy").payload("q", [{"path": "a"}])[
+        "read_kwargs"] == {"decision_attention_layout": "state_sees_own_question"}
     # Probe: nothing listening -> None, and the answer is cached (no second probe).
     calls = []
     monkeypatch.setattr(dmod, "_get", lambda *a: calls.append(a) or (_ for _ in ()).throw(OSError()))

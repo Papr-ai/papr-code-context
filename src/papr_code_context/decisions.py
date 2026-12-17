@@ -2,7 +2,8 @@
 
 Providers:
   nemotron  NVIDIA Nemotron 3.5 Decision 8B on your own loopback server (/v1/systemone). Nothing leaves the machine,
-            no key. The default ("auto") when a server answers on 127.0.0.1.
+            no key. Opt-in. Defaults to throughput layout and a 3 s budget: on one L4, accuracy layout took ~25 s
+            per grep and throughput layout p50 2.3 s / p90 2.8 s (Curation Bench, Dec 17 2026).
   jev       TypeSafe Jev, remote. Only when you choose it and supply your own TYPESAFE_API_KEY.
   papr      Jev through the Papr memory server, with your own PAPR_API_KEY. Only when you choose it.
 """
@@ -37,6 +38,9 @@ class Decisions:
             raise PermissionError("Approve sending the query, candidate paths and snippets to this service first")
         if type(snippets) is not bool:
             raise ValueError("snippets must be true or false")
+        if provider == "nemotron":
+            layout = layout or "throughput"
+            timeout = 3.0 if timeout == 1.5 else timeout
         if layout not in (None, *LAYOUTS):
             raise ValueError("layout: accuracy or throughput")
         self.provider, self.snippets, self.timeout, self.layout = provider, snippets, float(timeout), layout

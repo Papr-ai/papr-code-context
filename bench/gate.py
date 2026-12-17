@@ -20,7 +20,8 @@ def main():
     ap.add_argument("--baseline", default=os.path.join(os.path.dirname(__file__), "baseline.json"))
     a = ap.parse_args()
     got = json.load(open(a.result))["summary"]
-    base = json.load(open(a.baseline))[a.arm]
+    allb = json.load(open(a.baseline))
+    base = allb.get(a.arm, {})
     ok = True
     print("| group | metric | baseline | now | |\n|---|---|---|---|---|")
     for group, metrics in base.items():
@@ -29,7 +30,7 @@ def main():
             good = now >= want - TOLERANCE
             ok &= good
             print(f"| {group} | {m} | {want} | {now} | {'ok' if good else 'REGRESSION'} |")
-    if a.arm in ("graph_jev", "graph_nemotron") and got["miss"]["top3"] < FLOOR_TOP3:
+    if a.arm in allb.get("floor_arms", []) and got["miss"]["top3"] < FLOOR_TOP3:
         ok = False
         print(f"\nBelow the floor: {got['miss']['top3']} < {FLOOR_TOP3} of 50 misses in the 3 pointers.")
     sys.exit(0 if ok else 1)

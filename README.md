@@ -87,12 +87,12 @@ Settings: `~/.config/papr-code-context/settings.json` (owner-only). Setup won't 
 
 | Setting | Our default (best on the bench) | Alternatives |
 |---|---|---|
-| `rerank` | `"auto"`: NVIDIA Nemotron 3.5 Decision 8B if you run it on `127.0.0.1`, else the local graph order. No key, no hosted service. | `None` (decision pass off), `"jev"` / `"papr"` (Jev, with **your own** key) |
+| `rerank` | `"auto"`: the local graph order. No model call, no key, no hosted service. | `"nemotron"` (NVIDIA's open model on your own machine, no key), `"jev"` / `"papr"` (Jev, with **your own** key) |
 | `fire` | `"repo_wide"`: every unscoped grep, hit or miss | `"miss"`: only when grep found nothing |
 | `use_request` | `True`: read the newest user message from the Claude Code transcript (read-only, tail only) | `False`: the grep pattern alone (35 vs 44 of 50 misses recovered) |
 | graph parser | tree-sitter when `.[graph]` is installed | regex fallback, no extra dependency |
 
-With the default, nothing leaves your machine: the decision model runs on your own loopback server. If you choose Jev, `consent=True` also approves sending the query, your latest message, the grep command, up to 20 relative paths and 900-character snippets to that service. We never provide or bundle a key.
+With the default, nothing leaves your machine and no model is called. With `"nemotron"` the model runs on your own loopback server. If you choose Jev, `consent=True` also approves sending the query, your latest message, the grep command, up to 20 relative paths and 900-character snippets to that service. We never provide or bundle a key.
 
 ### Optional 4B and decision models
 
@@ -100,9 +100,20 @@ For [4B](https://huggingface.co/papr-ai/papr-embed-code-1-4b/tree/1c7d4003c610ee
 
 A decision service gets the query, the user's latest message, the grep command and up to 20 relative paths with 900-character snippets (`"snippets": false` sends paths only, which scores lower). Only trust services permitted to receive those fields. Never commit a key.
 
-#### Default: NVIDIA Nemotron 3.5 Decision 8B on your machine
+#### Open, keyless option: NVIDIA Nemotron 3.5 Decision 8B on your machine
 
-[`nvidia/NVIDIA-Nemotron-3.5-Decision-8B-BF16`](https://huggingface.co/nvidia/NVIDIA-Nemotron-3.5-Decision-8B-BF16) v1.0 (revision `cb83b363e8cb`, released 2026-12-15, [OpenMDW-1.1](https://openmdw.ai/license/1-1/)). Hosted by NVIDIA at [build.nvidia.com](https://build.nvidia.com/nvidia/nemotron-3.5-decision-8b); this package only talks to a server on `127.0.0.1`. With `rerank="auto"` the hook checks `127.0.0.1:8080` then `:8000` once (results cached 10 minutes), trusts only a server whose `/v1/models` names a Nemotron Decision model, and never starts one for you.
+[`nvidia/NVIDIA-Nemotron-3.5-Decision-8B-BF16`](https://huggingface.co/nvidia/NVIDIA-Nemotron-3.5-Decision-8B-BF16) v1.0 (revision `cb83b363e8cb`, released 2026-12-15, [OpenMDW-1.1](https://openmdw.ai/license/1-1/)). Hosted by NVIDIA at [build.nvidia.com](https://build.nvidia.com/nvidia/nemotron-3.5-decision-8b); this package only talks to a server on `127.0.0.1`. With `rerank="nemotron"` the hook checks `127.0.0.1:8080` then `:8000` once (results cached 10 minutes), trusts only a server whose `/v1/models` names a Nemotron Decision model, and never starts one for you. It uses throughput layout and a 3 s budget by default.
+
+Curation Bench, same 50 grep misses and chunk vectors as the Jev row above, one NVIDIA L4, vLLM, BF16:
+
+| Layout | needed file in the 3 pointers | ranked first | latency p50 / p90 |
+|---|---|---|---|
+| graph only (default) | 33 / 50 | 18 | none |
+| Nemotron, throughput layout | **40** | **33** | 2.3 s / 2.8 s |
+| Nemotron, accuracy layout | 36 (20 of 75 timed out at 30 s) | 30 | 25 s / 30 s |
+| Jev (your own key) | 42 | 33 | 0.33 s / 0.44 s |
+
+On an L4 it misses the 1.5 s budget we use for Jev, and it is 2 rows short of our 41/50 bar, so it's opt-in rather than the default. Faster GPUs (Hopper, Blackwell + NVFP4) should be quicker; we haven't measured them.
 
 - **Linux + NVIDIA GPU (official, Ampere or newer, ~17 GB BF16):**
   `docker run --rm --gpus all -p 127.0.0.1:8000:8000 vllm/vllm-openai:nemotron-3.5-decision-8b nvidia/NVIDIA-Nemotron-3.5-Decision-8B-BF16 --dtype bfloat16 --max-model-len 16384 --max-num-batched-tokens 16384`

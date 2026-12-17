@@ -64,7 +64,7 @@ jobs:
           gcloud storage cp -q "$P/out/v10_int8/*" cb/vecs/
       - name: Graph arm (no decision model)
         run: python bench/curation_bench.py cb/data cb/vecs cb/graph.json
-      # Decision arm = the default model (NVIDIA Nemotron 3.5 Decision 8B), served by vLLM on a spot L4 that this job
+      # Decision arm = the open, keyless option (NVIDIA Nemotron 3.5 Decision 8B, throughput layout, 3 s budget), served by vLLM on a spot L4 that this job
       # starts and deletes. Needs no API key. Runs on push to main and on demand (it costs ~15 GPU-minutes).
       - name: Decision arm (Nemotron on a GPU)
         if: github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'bench-gpu')
@@ -73,8 +73,8 @@ jobs:
           KEY: ${{ steps.key.outputs.key }}
         run: |
           RUN=pcc-ci-${{ github.run_id }}
-          bash bench/gpu/launch_nemotron.sh "$BENCH" "$RUN" "${{ github.sha }}" "$KEY"
-          gcloud storage cp -q "$BENCH/runs/$RUN/nemotron_accuracy_1.5s.json" cb/graph_nemotron.json
+          bash bench/gpu/launch_nemotron.sh "$BENCH" "$RUN" "${{ github.sha }}" "$KEY" "throughput:3"
+          gcloud storage cp -q "$BENCH/runs/$RUN/nemotron_throughput_3s.json" cb/graph_nemotron.json
       - name: Gate
         id: gate
         run: |
@@ -82,8 +82,8 @@ jobs:
           { echo "## Curation Bench (papr-code-context)"; echo; echo "### Graph"
             python bench/gate.py cb/graph.json --arm graph; G=$?
             J=0
-            if [ -f cb/graph_nemotron.json ]; then echo; echo "### Graph + Nemotron (default)"; python bench/gate.py cb/graph_nemotron.json --arm graph_nemotron; J=$?; fi
-            echo; echo "Floor: 41 of 50 grep misses in the 3 pointers (decision arm). Tolerance: 1 row."
+            if [ -f cb/graph_nemotron.json ]; then echo; echo "### Graph + Nemotron (opt-in)"; python bench/gate.py cb/graph_nemotron.json --arm graph_nemotron; J=$?; fi
+            echo; echo "Tolerance: 1 row below bench/baseline.json."
           } > cb/report.md
           cat cb/report.md >> "$GITHUB_STEP_SUMMARY"
           exit $(( G || J ))

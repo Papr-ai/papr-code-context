@@ -45,7 +45,7 @@ curl -s 127.0.0.1:8000/v1/systemone -H 'Content-Type: application/json' -d '{"mo
 R="$W/py/bin/python repo/bench/curation_bench.py cb/data cb/vecs"
 echo "== bench start $(date -u +%T)"
 # ARMS (metadata) = "layout:timeout ...", e.g. "accuracy:1.5 throughput:10". Finished arms are skipped after a restart.
-ARMS=$(md arms | tr ';' ' '); ARMS=${ARMS:-"accuracy:1.5 throughput:1.5 accuracy:30 throughput:30"}
+ARMS=$(md arms | tr ';' ' '); ARMS=${ARMS:-"throughput:3"}
 for a in $ARMS; do
   L=${a%%:*}; T=${a##*:}; F=cb/nemotron_${L}_${T}s.json
   gcloud storage ls $OUT/$(basename $F) >/dev/null 2>&1 && continue

@@ -16,11 +16,10 @@ def setup(root, model_dir, *, consent=False, profile="0.6b", config=None, rerank
     """Index one trusted worktree and write private settings.
 
     Defaults: pointers on every repo-wide grep (fire="repo_wide"), the user's latest message as part of the query
-    (use_request=True) and a decision pass over the top 20 with rerank="auto": NVIDIA Nemotron 3.5 Decision 8B if
-    you run it on 127.0.0.1, else the local graph order. "auto" never calls a hosted service and needs no key.
-    rerank="jev" (your own TYPESAFE_API_KEY) or "papr" (your own PAPR_API_KEY) are opt-in; with them,
-    consent=True also covers sending the query, your latest message, up to 20 paths and 900-character snippets.
-    rerank=None turns the decision pass off.
+    (use_request=True) and rerank="auto": the local graph order, with no model call, no hosted service and no key.
+    A decision pass is opt-in: "nemotron" (NVIDIA Nemotron 3.5 Decision 8B you run on 127.0.0.1), or "jev" /
+    "papr" with your own TYPESAFE_API_KEY / PAPR_API_KEY. With Jev, consent=True also covers sending the query, your
+    latest message, up to 20 paths and 900-character snippets. rerank=None is the same as "auto".
     """
     if consent is not True:
         raise PermissionError("Select a specific repository and confirm indexing")
@@ -92,12 +91,10 @@ def decisions(data):
     options = dict(data["rerank"])
     provider = options.get("provider")
     if provider == "auto":
-        # Open model on your own machine, or nothing. Never a hosted service, never a key we provide.
-        port = find_nemotron()
-        if port is None:
-            return None
-        options.update(provider="nemotron", port=port)
-    elif provider == "nemotron" and "port" not in options:
+        # Graph order. Nemotron measured 40/50 (floor 41) at 2.3 s on an L4, so it stays opt-in (issue #3).
+        # Never a hosted service, never a key we provide.
+        return None
+    if provider == "nemotron" and "port" not in options:
         port = find_nemotron()
         if port is None:
             return None
