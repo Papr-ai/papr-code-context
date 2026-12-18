@@ -19,7 +19,7 @@ echo "VM $NAME in $ZONE"
 trap 'gcloud compute instances delete "$NAME" --zone "$ZONE" --quiet >/dev/null 2>&1 || true' EXIT
 for i in $(seq 1 240); do
   gcloud storage ls "$OUT/DONE" >/dev/null 2>&1 && { echo done; exit 0; }
-  gcloud storage ls "$OUT/FAILED" >/dev/null 2>&1 && { gcloud storage cat "$OUT/FAILED"; gcloud storage cat "$OUT/run.log" | tail -40; exit 1; }
+  gcloud storage ls "$OUT/FAILED" >/dev/null 2>&1 && { echo "::error::GPU replay failed; inspect private run logs"; exit 1; }
   st=$(gcloud compute instances describe "$NAME" --zone "$ZONE" --format="value(status)" 2>/dev/null || echo GONE)
   [ "$st" = "TERMINATED" ] && gcloud compute instances start "$NAME" --zone "$ZONE" --quiet >/dev/null 2>&1 || true
   sleep 30

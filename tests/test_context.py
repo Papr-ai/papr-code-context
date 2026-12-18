@@ -281,3 +281,14 @@ def test_key_filter_does_not_skip_its_own_source(tmp_path):
     ]:
         path.write_text("-----BEGIN " + header + "-----\nfixture only\n")
         assert index.source(tmp_path, "source.py") is None
+
+
+def test_seen_not_sent_again(ctx):
+    ctx.refresh(consent=True)
+    ctx.remember("round", ["bill.py"])
+
+    class Reject:
+        def order(self, *args, **kwargs):
+            raise AssertionError("no decision needed for a single fresh file")
+
+    assert [h["path"] for h in ctx.search("invoice", session="round", ranker=Reject())["files"]] == ["time.ts"]
