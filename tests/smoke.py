@@ -50,7 +50,11 @@ def run():
         ]:
             (repo / (name + ".py")).write_text(src + "\n")
         subprocess.run(["git", "-C", str(repo), "add", "."], check=True)
-        print(setup(repo, model, consent=True, config=home / "settings.json"))
+        config = home / "settings.json"
+        start = time.monotonic()
+        summary = setup(repo, model, consent=True, config=config)
+        assert summary["indexed"] == 3
+        print("index seconds", round(time.monotonic() - start, 3))
         idx = configured()
         for q, expect in [
             ("reverse a sequence of elements", "flip.py"),
@@ -77,18 +81,47 @@ def run():
                 text=True,
                 capture_output=True,
                 cwd=repo,
-                timeout=7,
+                timeout=6,
                 check=True,
             ).stdout
 
-        assert not hook({**event, "tool_response": {"numFiles": 1, "filenames": ["flip.py"]}})
+        # A repo-wide hit should add only files not already printed by grep. Miss-only
+        # mode is the setting that must stay silent on a hit. Sessions are independent.
+        hit = {**event, "session_id": "hit", "tool_response": {"numFiles": 1, "filenames": ["flip.py"]}}
+        text = json.loads(hook(hit))["hookSpecificOutput"]["additionalContext"]
+        assert "flip.py" not in text and "flatten.py" in text
+        assert not hook({**event, "tool_input": {"pattern": "reverse", "glob": "*.py"}})
+        settings = json.loads(config.read_text())
+        config.write_text(json.dumps({**settings, "fire": "miss"}))
+        assert not hook({**hit, "session_id": "miss-only"})
+        config.write_text(json.dumps(settings))
         start = time.monotonic()
         assert "flip.py" in hook(event)
         print("cold hook seconds", round(time.monotonic() - start, 3))
         assert "flip.py" not in hook(event)
         asyncio.run(mcp_check())
+        # New artifacts go through Git, the real encoder, SQLite and the subprocess hook.
+        for name, body in [("docs/guide.md", "# Reversing lists and sequences"),
+                           ("app/(main)/page.tsx", "export const Page = () => null;"),
+                           ("tests/test_flip.py", "def test_reverse(): pass"),
+                           ("credentials.md", "never index this")]:
+            path = repo / name
+            path.parent.mkdir(exist_ok=True, parents=True)
+            path.write_text(body)
+        subprocess.run(["git", "-C", str(repo), "add", "."], check=True)
+        assert idx.refresh(consent=True)["changed"] == 3
+        transcript = home / "turn.jsonl"
+        for i, name in enumerate(["docs/guide.md", "app/(main)/page.tsx", "tests/test_flip.py"]):
+            msg = {"role": "user", "content": "Please update " + name}
+            transcript.write_text(json.dumps({"type": "user", "message": msg}))
+            response = hook({**event, "tool_input": {"pattern": "xs"}, "session_id": str(i),
+                             "transcript_path": str(transcript)})
+            ctx = json.loads(response)["hookSpecificOutput"]["additionalContext"]
+            assert name in ctx.split("also check")[0] and "credentials.md" not in ctx
+        print("private cache bytes", idx.path.stat().st_size)
         idx.forget()
-        print("MCP initialize/list/call ×2, grep hit/miss/repeat, revoke OK")
+        assert not idx.path.exists() and not hook({**event, "session_id": "revoked"})
+        print("MCP initialize/list/call ×2, repo-wide/scoped/miss-only/repeat, refresh, short pattern, revoke OK")
 
 
 if __name__ == "__main__":

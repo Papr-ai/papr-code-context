@@ -10,3 +10,9 @@ build/
 *.sqlite*
 *.onnx
 *.safetensors
+
+# Private replay fixtures, generated vectors and per-case outputs
+/cb/
+/bench/data/
+/bench/vecs/
+/bench/results/
