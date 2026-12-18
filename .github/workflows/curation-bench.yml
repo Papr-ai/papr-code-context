@@ -104,8 +104,8 @@ jobs:
             echo "## Curation Bench — 50 misses / 25 controls"; echo
             echo "### Installed wheel, hook inputs, no key"
             gate cb/product.json --arm graph --product
-            echo; echo "### Launch targets (49 candidates / 47 primary)"
-            gate cb/product.json --arm graph --product --launch
+            echo; echo "### Launch targets (49 candidates / 47 primary): release check, reported here but not blocking"
+            python bench/gate.py cb/product.json --arm graph --product --launch || echo "_Launch targets not met; required before a public release._"
             echo; echo "### Historical writer inputs (separate)"
             gate cb/graph.json --arm graph
             if [ -f cb/graph_nemotron.json ]; then

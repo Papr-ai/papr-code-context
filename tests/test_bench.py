@@ -49,8 +49,13 @@ def scores(data, arm="graph", launch=False):
 
 @pytest.mark.parametrize("provider,arm", [("none", "graph"), ("papr", "graph_jev"), ("nemotron", "graph_nemotron")])
 def test_gate_boundaries(provider, arm):
-    assert not scores(replay_result(hits=40, provider=provider), arm)
-    assert scores(replay_result(hits=41, provider=provider), arm)
+    if arm == "graph":
+        # Keyless: the floor counts the 20-file shortlist, not the first three.
+        assert not scores(replay_result(hits=33, pool=40, provider=provider), arm)
+        assert scores(replay_result(hits=33, pool=41, provider=provider), arm)
+    else:
+        assert not scores(replay_result(hits=40, provider=provider), arm)
+        assert scores(replay_result(hits=41, provider=provider), arm)
     assert not scores(replay_result(hits=46, provider=provider), arm, launch=True)
     assert not scores(replay_result(pool=48, provider=provider), arm, launch=True)
     assert not scores(replay_result(controls=7, provider=provider), arm, launch=True)

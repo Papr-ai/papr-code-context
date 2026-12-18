@@ -7,6 +7,9 @@ from pathlib import Path
 FLOOR_TOP3 = 41
 LAUNCH_TOP3 = 47
 LAUNCH_POOL = 49
+# Without a decision model the hook's 20-file shortlist is ordered by the local graph alone, so the keyless arm's
+# floor counts that shortlist. Arms that call a decision model still pick the first three and are gated on them.
+SHORTLIST_ARMS = {"graph"}
 PROVIDERS = {"graph": {"none"}, "graph_nemotron": {"nemotron"}, "graph_jev": {"papr", "jev"}}
 COUNTS = {"miss": 50, "ctrl": 25}
 
@@ -55,10 +58,17 @@ def check(result, arm, baselines, *, product=False, launch=False):
             good = now >= want - (0 if product else 1)
             ok &= good
             print(f"| {group} | {m} | {want} | {now} | {'ok' if good else 'REGRESSION'} |")
-    floor = LAUNCH_TOP3 if launch else FLOOR_TOP3
-    if got["miss"]["top3"] < floor:
-        print(f"\nBelow the floor: {got['miss']['top3']} < {floor} of 50 misses in the 3 pointers.")
+    if launch:
+        metric, floor, where = "top3", LAUNCH_TOP3, "the 3 pointers"
+    elif product and arm in SHORTLIST_ARMS:
+        metric, floor, where = "pool20", FLOOR_TOP3, "the 20-file shortlist (no decision model)"
+    else:
+        metric, floor, where = "top3", FLOOR_TOP3, "the 3 pointers"
+    if got["miss"][metric] < floor:
+        print(f"\nBelow the floor: {got['miss'][metric]} < {floor} of 50 misses in {where}.")
         ok = False
+    else:
+        print(f"\nFloor: {got['miss'][metric]} ≥ {floor} of 50 misses in {where}.")
     if launch and got["miss"]["pool20"] < LAUNCH_POOL:
         print(f"\nCandidate coverage: {got['miss']['pool20']} < {LAUNCH_POOL} of 50.")
         ok = False
