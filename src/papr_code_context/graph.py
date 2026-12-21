@@ -316,13 +316,14 @@ W_DEF, W_LINK, W_NEAR = 0.5, 0.3, 0.2
 MAX_DEF_FILES, MAX_DEG = 3, 25
 
 
-def fuse(dense, defs, links, syms, k=10):
+def fuse(dense, defs, links, syms, k=10, *, eligible=None):
     """v1.1: papr-embed finds the area, the graph re-ranks inside it.
 
     score = dense (min-max over hits) + W_DEF * min(#searched symbols defined, 2)
           + W_LINK * sum(dense(q) / sqrt(deg(q))) over linked hits q + W_NEAR * dense(f) if linked to a definer.
     """
-    ds = [(p, s) for p, s in dense.items() if not SKIP.search(p)]
+    allowed = eligible or (lambda p: not SKIP.search(p))
+    ds = [(p, s) for p, s in dense.items() if allowed(p)]
     if not ds:
         return []
     lo, hi = min(s for _, s in ds), max(s for _, s in ds)
@@ -338,7 +339,7 @@ def fuse(dense, defs, links, syms, k=10):
         bump(p, s, f"papr-embed {s:.2f}")
     count = {}
     for sym in syms:
-        found = [d for d in defs.get(sym, ()) if not SKIP.search(d.path)]
+        found = [d for d in defs.get(sym, ()) if allowed(d.path)]
         files = {d.path for d in found}
         if not files or len(files) > MAX_DEF_FILES:
             continue
@@ -355,14 +356,16 @@ def fuse(dense, defs, links, syms, k=10):
         if not ns or len(ns) > MAX_DEG:
             continue
         w = W_LINK * s / math.sqrt(len(ns))
-        for q in ns:
+        for q in sorted(ns):
+            if not allowed(q):
+                continue
             bump(q, w, f"linked to {p.rsplit('/', 1)[-1]}" if s >= 0.5 else None)
     for f in count:
         for q in links.of(f):
             if q in norm:
                 bump(q, W_NEAR * norm[q])
     order = sorted(
-        (p for p in score if p not in links.reexports and not SKIP.search(p)), key=lambda p: -score[p]
+        (p for p in score if p not in links.reexports and allowed(p)), key=lambda p: (-score[p], p)
     )
     return [
         {"path": p, "score": score[p], "why": list(dict.fromkeys(why.get(p, [])))[:3], "def": hit.get(p)}
@@ -374,6 +377,6 @@ class Graph:
     """Everything the ranker needs about one snapshot of source files ({path: text})."""
 
     def __init__(self, files, *, use_tree_sitter=True):
-        src = {p: t for p, t in files.items() if not SKIP.search(p)}
+        src = files  # Eligibility depends on the request. Match the persisted graph.
         self.defs = definitions(src, use_tree_sitter=use_tree_sitter)
         self.links = Links(imports(src), {p for p, t in src.items() if is_reexport(p, t)})

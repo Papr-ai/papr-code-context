@@ -12,14 +12,16 @@ from pathlib import Path
 
 import numpy as np
 
+from .evidence import prepare
 from .graph import Definition, Graph, Links, definitions, imports, is_reexport
 from .models import PREFIX, normalize
-from .rank import Lexicon, rank, snippet
+from .rank import DEPTH, Lexicon, rank, toks
 
 SUFFIX = set(
     [
         "py",
         "pyw",
+        "md",
         "js",
         "jsx",
         "ts",
@@ -105,13 +107,20 @@ def tracked(root):
 
 
 def allowed(name):
-    if not re.fullmatch(r"[a-zA-Z0-9_@][a-zA-Z0-9_@./+ -]{0,239}", name):
+    if not 1 <= len(name) <= 240:
         return False
+    # Permit complete route-group directories, not arbitrary shell punctuation.
+    # Apply the same hidden/credential/vendor checks *inside* a group.
     parts = name.lower().split("/")
+    for i, part in enumerate(parts[:-1]):
+        if re.fullmatch(r"\([a-z0-9_@][a-z0-9_@.+ -]*\)", part):
+            parts[i] = part[1:-1]
+    if not re.fullmatch(r"[a-z0-9_@][a-z0-9_@./+ -]*", "/".join(parts), re.ASCII) or not name.isascii():
+        return False
     return (
         not any(not p or p.startswith(".") or p in DENY or SECRET.search(p) for p in parts)
         and parts[-1].rsplit(".", 1)[-1] in SUFFIX
-        and ".min." not in name
+        and ".min." not in name.lower()
     )
 
 
@@ -197,6 +206,13 @@ def _windows(name, lines, model):
         i = k
 
 
+def embedding_query(query, request):
+    message = " ".join(request[:1200].split())
+    if message and not message.startswith(query):
+        return query + "\n" + message
+    return message or query
+
+
 class Index:
     def __init__(self, root, model, *, cache=None):
         self.root = repo(root)
@@ -230,6 +246,10 @@ class Index:
             self.path.as_uri() + ("?mode=rwc" if build else "?mode=rw"), uri=True, timeout=2
         )
 
+    def _chunk_vectors(self, name, text, found):
+        for start, end, doc in chunks(name, text, self.model, found):
+            yield start, end, self.model.embed(doc)
+
     def refresh(self, *, consent=False):
         """Only the calling host can request indexing. One atomic revision, no source saved."""
         if consent is not True:
@@ -262,8 +282,8 @@ class Index:
                     "INSERT INTO defs VALUES (?,?,?,?,?,?)",
                     [(d.path, d.name, d.kind, d.parent, d.l0, d.l1) for d in found],
                 )
-                for start, end, doc in chunks(name, text, self.model, found):
-                    v = normalize(self.model.embed(doc), self.model.dim)
+                for start, end, vector in self._chunk_vectors(name, text, found):
+                    v = normalize(vector, self.model.dim)
                     db.execute(
                         "INSERT INTO chunks VALUES (?,?,?,?)",
                         (name, start, end, v.astype("<f4").tobytes()),
@@ -319,13 +339,14 @@ class Index:
 
     def search(self, query, *, limit=3, session=None, ranker=None, request="", command="", pattern="",
                grep_hits=()):
-        """Up to 3 pointers (papr-embed top 20 re-ranked by the code graph, then by the decision model when one is
-        configured) plus up to 2 "also check" files semantic search could not reach. No score cutoff: the order is
+        """Up to 3 pointers (hybrid shortlist ordered by the code graph, then by the decision model when one is
+        configured) plus up to 2 "also check" complementary files. No score cutoff: the order is
         the signal. `request` is the user's message this turn; it sharpens both the embedding and the decision."""
         query = " ".join(query.split())[:1800]
         if len(query) < 3:
             raise ValueError("Provide a specific query")
-        embed_text = query + ("\n" + " ".join(request.split())[:1200] if request.strip() else "")
+        request = request[:1200]
+        embed_text = embedding_query(query, request)
         with closing(self.connect()) as db:
             db.execute("BEGIN")
             if not db.execute("SELECT n FROM build").fetchone():
@@ -359,24 +380,25 @@ class Index:
                 continue
             texts[name] = text
             hits.append(item)
-            if len(hits) == 20:
+            if len(hits) == DEPTH:
                 break
         # Lexical + link sources read the current tracked source (capped like Papr Work: 3,000 files).
-        for name in list(shas)[:3000]:
+        for name in sorted(shas)[:3000]:
             if name not in texts and name in live:
                 text = source(self.root, name)
                 if text and digest(text) == shas[name]:
                     texts[name] = text
-        ranked = rank(texts, hits, query=query, command=command, pattern=pattern, grep_hits=grep_hits,
-                      graph=graph, lexicon=Lexicon(texts))
+        suppressed = {p for p, sha in seen.items() if shas.get(p) == sha}
+        ranked = rank(texts, hits, query=query, command=command, pattern=pattern, request=request,
+                      grep_hits=grep_hits, exclude=suppressed, graph=graph, lexicon=Lexicon(texts))
         pointers, status = ranked["pointers"], "graph"
+        span = {h["path"]: (h["start"], h["end"]) for h in hits}
         if ranker and len(ranked["pool"]) > 1:
-            lines = {h["path"]: (h["start"], h["end"]) for h in hits}
-            pool = [{**h, "snippet": snippet(texts.get(h["path"], ""), lines.get(h["path"]))} for h in ranked["pool"]]
+            hosted = getattr(ranker, "provider", None) != "nemotron"
+            pool = prepare(ranked["pool"], texts, span, toks(embed_text), hosted=hosted)
             ordered, status = ranker.order(query, pool, request=request, command=command)
             if status != "local:fallback":
                 pointers = ordered
-        span = {h["path"]: (h["start"], h["end"]) for h in hits}
 
         def out(h):
             d = h.get("def")
@@ -388,10 +410,10 @@ class Index:
                 row["decision"] = h["decision"]
             return row
 
-        fresh = [h for h in pointers if seen.get(h["path"]) != shas.get(h["path"])]
-        also = [h for h in ranked["also_check"] if seen.get(h["path"]) != shas.get(h["path"])]
+        primary = pointers[:min(3, max(1, limit))]
+        paths = {h["path"] for h in primary}
         return {
             "ranking": status,
-            "files": [out(h) for h in fresh[: min(3, max(1, limit))]],
-            "also_check": [out(h) for h in also],
+            "files": [out(h) for h in primary],
+            "also_check": [out(h) for h in ranked["also_check"] if h["path"] not in paths],
         }

@@ -1,7 +1,43 @@
 {
-  "_note": "papr-code-context on Curation Bench (50 grep misses + 25 controls), this package's AST chunker (vectors 4596a3478f5b-pcc-5aff7fc35bd8). Tolerance: 1 row below baseline per metric. Floor 41/50 in the 3 pointers applies to arms listed in floor_arms. Change only in a PR that explains why.",
-  "floor_arms": ["graph_jev"],
-  "graph": {"miss": {"harness": 44, "top3": 35}, "ctrl": {"harness": 17}},
-  "graph_jev": {"miss": {"harness": 46, "top3": 40}, "ctrl": {"harness": 17, "top3": 15}},
-  "graph_nemotron": {"miss": {"harness": 46, "top3": 40}, "ctrl": {"harness": 16, "top3": 15}}
+  "_note": "Legacy writer baselines: AST 4596a3478f5b-pcc-5aff7fc35bd8; 1 row tolerance. Product: paired no-key wheel at 4409046, same shell parser, Git snapshots and hook inputs. No control tolerance. All active arms must also clear the independent 41/50 top-three floor.",
+  "graph": {
+    "miss": {
+      "harness": 44,
+      "top3": 35
+    },
+    "ctrl": {
+      "harness": 17
+    }
+  },
+  "graph_jev": {
+    "miss": {
+      "harness": 46,
+      "top3": 40
+    },
+    "ctrl": {
+      "harness": 17,
+      "top3": 15
+    }
+  },
+  "graph_nemotron": {
+    "miss": {
+      "harness": 46,
+      "top3": 40
+    },
+    "ctrl": {
+      "harness": 16,
+      "top3": 15
+    }
+  },
+  "product": {
+    "miss": {
+      "top3": 25,
+      "pool20": 31
+    },
+    "ctrl": {
+      "top3": 8,
+      "pool20": 10,
+      "harness": 11
+    }
+  }
 }

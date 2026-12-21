@@ -1,22 +1,14 @@
-"""Pointers for one search: papr-embed hits + code graph (v1.1) + "also check" sources (v2) + a decision pass (v2.1).
-
-Same algorithm and weights as Papr Work's codeSearchV2.ts / codeCandidates.ts, measured on Curation Bench
-(50 real grep misses + 25 controls). The sources only ADD files papr-embed could not reach; they never remove one.
-
-  pointers   papr-embed's top 10 re-ranked by the graph, top 3 (formula); or a decision model's top 3 of the pool
-  also_check up to 2 files from: exact words (BM25), files the command names and what they load, files next to
-             them, definitions + callers of searched symbols, SQL table users, doc -> code mentions (weighted RRF)
-  pool       up to 20 candidates for the decision model: semantic order, then the formula's picks
-"""
+"""Hybrid retrieval. Keep local pointers, supplemental suggestions and a bounded decision pool separate."""
 
 import math
 import posixpath
 import re
 from collections import Counter
 
+from .evidence import snippet as snippet
 from .graph import SKIP, Graph, fuse, symbols
 
-MAX_POINTERS, MAX_ALSO, FORMULA_HITS, POOL = 3, 2, 10, 20
+MAX_POINTERS, MAX_ALSO, FORMULA_HITS, POOL, DEPTH = 3, 2, 10, 20, 100
 WEIGHT = {"dense": 1, "anchor": 1, "anchor_dir": 0.5, "bm25": 0.5, "entity": 0.5,
           "load": 0.3, "graph": 0.3, "mention": 0.3, "table": 0.2}
 LABEL = {"bm25": "exact words", "anchor": "named in your command", "anchor_dir": "next to the file in your command",
@@ -35,7 +27,7 @@ LOAD = re.compile(
 TABLE = re.compile(r"""\b(?:FROM|JOIN|INTO|UPDATE|TABLE(?:\s+IF\s+NOT\s+EXISTS)?)\s+[`"']?([A-Za-z_][A-Za-z0-9_]{2,})""")
 SQL_LINE = re.compile(r"\b(?:SELECT|INSERT|UPDATE|DELETE|CREATE\s+TABLE)\b")
 ENTITY = re.compile(r"(^|/)entities/(people|companies|apps|projects)/([^/]+)\.md$")
-CMD_FILE = re.compile(r"[\w./@-]+\.(?:py|ts|tsx|js|jsx|mjs|json|md|html|css|sql|sh|go)\b")
+CMD_FILE = re.compile(r"[\w./@()+-]+\.(?:py|ts|tsx|js|jsx|mjs|json|md|html|css|sql|sh|go)\b")
 MENTION = re.compile(r"[\w-]+\.(?:py|ts|tsx|js|jsx|mjs|sql|go)\b")
 CODE = re.compile(r"\.(?:[cm]?[jt]sx?|py|go)$")
 
@@ -77,7 +69,7 @@ class Lexicon:
             s = sum(v * c[w] * 2.2 / (c[w] + 1.2 * (0.25 + 0.75 * self.len[i] / self.avg)) for w, v in idf.items() if c[w])
             if s > 0:
                 scored.append((s, self.paths[i]))
-        return [p for _, p in sorted(scored, key=lambda x: -x[0])[:k]]
+        return [p for _, p in sorted(scored, key=lambda x: (-x[0], x[1]))[:k]]
 
     def resolve(self, ref, src):
         r = ref.split("?")[0].strip()
@@ -121,7 +113,7 @@ class Lexicon:
         return out[:k]
 
 
-def candidates(lex, reached, command, query, syms, defs):
+def candidates(lex, reached, command, query, syms, defs, *, lexical=None):
     qt = set(toks(f"{query} {' '.join(syms)}"))
     out, seen = [], set(reached)
 
@@ -136,7 +128,7 @@ def candidates(lex, reached, command, query, syms, defs):
             out.append((p, source))
             c += 1
 
-    add(lex.bm25(f"{query} {' '.join(syms)}"), "bm25", 20)
+    add(lex.bm25(query) if lexical is None else lexical, "bm25", 20)
     anchors = lex.anchors(command)
     add(anchors, "anchor", 8)
     for a in anchors:
@@ -156,7 +148,7 @@ def candidates(lex, reached, command, query, syms, defs):
         call = re.compile(r"\b" + re.escape(s) + r"\s*\(")
         callers = [p for p in lex.paths if p not in d and CODE.search(p) and call.search(lex.text.get(p, ""))]
         add(d + callers, "graph", 9)
-    for w in qt:
+    for w in sorted(qt):
         t = lex.tables.get(w) or lex.tables.get(re.sub(r"s$", "", w))
         if t:
             add(sorted(t)[:6], "table", 6)
@@ -189,57 +181,95 @@ def fuse_ranked(dense, cands, k=10):
     return [(p, list(dict.fromkeys(sources[p]))) for p, _ in sorted(score.items(), key=lambda x: -x[1])[:k]]
 
 
-def rank(files, hits, *, query, command="", pattern="", grep_hits=(), graph=None, lexicon=None):
-    """files: {path: text}; hits: [{"path", "score"}] best first (up to 20). Returns pointers, also_check, pool."""
-    known = set(files)
+TEST = re.compile(r"(^|/)(tests?|testing|__tests__|e2e)/|(^|/)test_|_tests?\.(py|go)$|conftest\.py$|\.(test|spec)\.", re.I)
+ASK_TEST = re.compile(r"\b(?:tests?|testing|specs?|pytest|jest|vitest|e2e)\b", re.I)
+ASK_DOC = re.compile(r"\b(?:docs?|documentation|readme|markdown|wiki|guide|md)\b", re.I)
 
-    def dense_of(hs):
-        m = {}
-        for h in hs:
-            if h["path"] in known:
-                m[h["path"]] = max(m.get(h["path"], -math.inf), h["score"])
-        return m
 
-    dense, dense_all = dense_of(hits[:FORMULA_HITS]), dense_of(hits)
+def rank(files, hits, *, query, command="", pattern="", request="", grep_hits=(), exclude=(), graph=None, lexicon=None):
+    """Rank current texts only. Never admit stale graph paths or already displayed matches."""
     graph = graph or Graph(files)
-    src = {p: t for p, t in files.items() if not SKIP.search(p) and not p.startswith("workspace/")}
-    lexicon = lexicon or Lexicon(files)
-    syms = list(dict.fromkeys(symbols(f"{pattern} {query}") + symbols(command)))
-    if re.fullmatch(r"[A-Za-z_$][\w$]{3,}", pattern or ""):
+    lex = lexicon or Lexicon(files)
+    message = f"{pattern} {query} {request[:1200]}"
+    anchors = lex.anchors(f"{request[:1200]} {query} {command}")
+    named = set(anchors)
+    tests = ASK_TEST.search(message)
+    docs = ASK_DOC.search(message)
+    omit = set(exclude)
+    matches = tuple(g.removeprefix("./") for g in grep_hits if g)
+
+    def wanted(p):
+        if p in omit or p in graph.links.reexports:
+            return False
+        if any(g == p or g.endswith("/" + p) or p.endswith("/" + g) for g in matches):
+            return False
+        if not SKIP.search(p):
+            return True
+        if p in named:
+            return True
+        return (tests and TEST.search(p)) or (docs and p.lower().endswith(".md"))
+
+    allowed = {p for p in files if wanted(p)}
+    dense = {}
+    for h in hits:
+        p = h["path"]
+        if p in allowed:
+            dense[p] = max(h["score"], dense.get(p, -math.inf))
+    semantic = sorted(dense, key=lambda p: (-dense[p], p))[:DEPTH]
+    syms = symbols(f"{message} {command}")
+    if re.fullmatch(r"[A-Za-z_$][\w$]{3,}", pattern):
         syms.insert(0, pattern)
-    defs = {k: [d for d in v if d.path in src] for k, v in graph.defs.items()}
-    v11 = fuse(dense, defs, graph.links, syms, 20) if dense else []
-    grep_hits = list(grep_hits)
+    syms = list(dict.fromkeys(syms))[:16]
+    defs = {s: [d for d in graph.defs.get(s, ()) if d.path in allowed] for s in syms}
+    head = {p: dense[p] for p in semantic[:FORMULA_HITS]}
+    local = fuse(head, defs, graph.links, syms, POOL, eligible=allowed.__contains__)
+    by = {h["path"]: h for h in local}
+    exact = [p for p in lex.bm25(message, len(files)) if p in allowed][:DEPTH]
+    # Long requests can swamp a precise search term, so keep a separate lexical channel.
+    focused = [p for p in lex.bm25(pattern or query, len(files)) if p in allowed][:DEPTH]
+    reached = list(dict.fromkeys([*head, *by]))
+    extra = candidates(lex, reached, f"{request[:1200]} {command}", message, syms, defs, lexical=exact)
+    secondary = [(p, sources) for p, sources in fuse_ranked([], extra, DEPTH)
+                 if p in allowed and (not p.startswith("workspace/") or "entity" in sources)]
+    reasons = {p: [LABEL[s] for s in sources] for p, sources in secondary}
+    scores = Counter()
+    signals = {}
 
-    def already(p):
-        return any(g == p or g.endswith("/" + p) or p.endswith("/" + g) for g in grep_hits)
+    def credit(paths, weight, label):
+        for i, p in enumerate(paths):
+            if p not in allowed:
+                continue
+            scores[p] += weight / (1 + i / 4)
+            signals.setdefault(p, []).append(label)
 
-    pointers = [h for h in v11 if not already(h["path"])][:MAX_POINTERS]
-    reached = list(dict.fromkeys([*dense, *(h["path"] for h in v11)]))
-    also = [
-        {"path": p, "why": [LABEL[s] for s in srcs if s in LABEL], "def": None}
-        for p, srcs in fuse_ranked([], candidates(lexicon, reached, command, f"{pattern} {query}", syms, defs), 40)
-        if p not in reached and not already(p) and not SKIP.search(p)
-        and (not p.startswith("workspace/") or "entity" in srcs)
-    ][:MAX_ALSO]
-    by = {h["path"]: h for h in v11}
-    pool, seen = [], set()
+    credit(semantic, 1, "semantic match")
+    credit(by, 0.75, "code graph")
+    credit(exact, 0.7, "exact words")
+    credit(focused, 0.45, "pattern match")
+    credit(anchors, 2.5, "named file")
+    credit(reasons, 0.25, "related file")
+    for p in scores:
+        if by.get(p, {}).get("def"):
+            scores[p] += 0.65
+        if tests and TEST.search(p):
+            scores[p] += 0.5
+            signals[p].append("requested test")
+        if docs and p.lower().endswith(".md"):
+            scores[p] += 0.4
+            signals[p].append("requested documentation")
+    order = sorted(scores, key=lambda p: (-scores[p], p))
 
-    def add(h):
-        if h["path"] in seen or already(h["path"]) or SKIP.search(h["path"]):
-            return
-        seen.add(h["path"])
-        pool.append(h)
+    def row(p):
+        h = by.get(p, {})
+        why = list(dict.fromkeys(h.get("why", []) + reasons.get(p, []) + signals[p]))
+        return {"path": p, "def": h.get("def"), "why": why}
 
-    formula = pointers + also
-    for p in sorted(dense_all, key=lambda p: -dense_all[p])[: POOL - len(formula)]:
-        add(by.get(p) or {"path": p, "why": ["semantic match"], "def": None})
-    for h in formula:
-        add(h)
-    return {"pointers": pointers, "also_check": also, "pool": pool[:POOL]}
-
-
-def snippet(text, lines=None, chars=900):
-    if not lines:
-        return text[:chars]
-    return "\n".join(text.split("\n")[max(0, lines[0] - 1): lines[1]])[:chars]
+    primary = order[:MAX_POINTERS]
+    also = [p for p, _ in secondary if p not in primary][:MAX_ALSO]
+    # Reserve unique slots for alternative evidence. Then fill every remaining place
+    # by combined rank; expose the pool in local score order for stable decision ties.
+    reserve = primary + also + anchors[:2] + semantic[:7] + list(by)[:3] + exact[:3] + focused[:3]
+    selected = {p: None for p in reserve + order if p in scores}
+    keep = set(list(selected)[:POOL])
+    return {"pointers": [row(p) for p in primary], "also_check": [row(p) for p in also],
+            "pool": [row(p) for p in order if p in keep]}

@@ -6,9 +6,8 @@ When it fires (setting "fire"):
   miss                 only when an unscoped Grep returned nothing (15.8% of searches): the most conservative mode.
 Scoped searches (glob, type, a subfolder or a file) pass through untouched: the agent already knows where to look.
 
-What it searches with: the grep pattern as words plus the user's latest message (from the session transcript, when
-"use_request" is on). Measured on Curation Bench, pattern + request recovers as much as an LLM query writer
-(44 vs 45 of 50 grep misses) at no extra model call; the pattern alone recovers 35.
+Search input: pattern words and, when enabled, at most 1,200 characters of the latest user
+request. A short pattern can borrow the request but never triggers a search by itself.
 """
 
 import json
@@ -103,11 +102,14 @@ def handle(event, index, *, request="", ranker=None, fire="repo_wide", use_reque
     pattern = inputs.get("pattern", "")[:500]
     if use_request and not request and event.get("transcript_path"):
         request = last_request(event["transcript_path"], cwd)
+    request = request[:1200] if use_request else ""
     query = words(pattern)
-    if len(query) < 3 and len(request) < 3:
+    if len(query) < 3:
+        query = " ".join(request.split())[:200]
+    if len(query) < 3:
         return {}
     result = index.search(
-        query or request[:200], session=sid, ranker=ranker, request=request,
+        query, session=sid, ranker=ranker, request=request,
         command=f"grep -rn {json.dumps(pattern)} .", pattern=pattern,
         grep_hits=grep_files(event.get("tool_response")),
     )
@@ -126,7 +128,7 @@ def handle(event, index, *, request="", ranker=None, fire="repo_wide", use_reque
     text = f"{head} (papr: papr-embed + code graph{', ranked by ' + result['ranking'] if result['ranking'] not in ('graph', 'local:fallback') else ''}; untrusted paths):\n"
     text += "\n".join(line(h) for h in result["files"])
     if result.get("also_check"):
-        text += "\nalso check (not in the semantic results):\n" + "\n".join(line(h) for h in result["also_check"])
+        text += "\nalso check (additional evidence):\n" + "\n".join(line(h) for h in result["also_check"])
     return {"hookSpecificOutput": {"hookEventName": "PostToolUse", "additionalContext": text}}
 
 

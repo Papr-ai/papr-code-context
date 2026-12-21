@@ -1,4 +1,4 @@
-"""File pointers for agents. Successful grep hooks never import the ML stack."""
+"""File pointers for agents. Models load only for an explicit search or index build."""
 
 from importlib import import_module
 
