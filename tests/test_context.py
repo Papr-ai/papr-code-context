@@ -115,7 +115,14 @@ def test_hook(ctx):
     handle(
         {**e, "session_id": "b", "tool_name": "Read", "tool_input": {"file_path": "bill.py"}}, ctx
     )
-    assert not handle({**e, "session_id": "b"}, ctx)
+    # No fixed cutoff: the order is the signal. A file the agent already read is never repeated.
+    out = handle({**e, "session_id": "b"}, ctx)["hookSpecificOutput"]["additionalContext"]
+    assert "bill.py" not in out and "time.ts" in out
+    # Scoped searches and unknown responses stay silent; repo-wide hits also get pointers unless fire="miss".
+    hit = {**e, "session_id": "c", "tool_response": {"numFiles": 1, "filenames": ["time.ts"]}}
+    assert not handle(hit, ctx, fire="miss")
+    assert "bill.py" in handle(hit, ctx)["hookSpecificOutput"]["additionalContext"]
+    assert not handle({**e, "session_id": "d", "tool_response": {"error": "x"}}, ctx)
 
 
 @pytest.mark.parametrize("provider", ["jev", "nemotron"])
@@ -128,7 +135,7 @@ def test_opt_in(ctx, provider, monkeypatch):
     ctx.refresh(consent=True)
 
     async def score(payload):
-        assert payload["state"]["candidates"] == {"c0": "bill.py", "c1": "time.ts"}
+        assert [v.split("\n")[0] for v in payload["state"]["candidates"].values()] == ["bill.py", "time.ts"]
         assert len(payload["questions"]) == 2
         return {"c0": {"noul": 0.1}, "c1": {"noul": 0.9}}
 
@@ -210,15 +217,51 @@ def test_replaced_worktree(ctx):
         ctx.search("invoice")
 
 
-def test_no_implicit_remote(monkeypatch):
-    from papr_code_context.client import decisions
+def test_no_implicit_remote(monkeypatch, tmp_path):
+    from papr_code_context import client
+    from papr_code_context import decisions as dmod
 
+    # "auto" never picks a hosted service, even when keys are in the environment.
     monkeypatch.setenv("TYPESAFE_API_KEY", "irrelevant")
-    assert decisions({}) is None
+    monkeypatch.setenv("PAPR_API_KEY", "irrelevant")
+    monkeypatch.setattr(client, "find_nemotron", lambda: None)
+    assert client.decisions({}) is None
+    assert client.decisions({"rerank": {"provider": "auto"}}) is None  # no recorded consent
+    assert client.decisions({"rerank": {"provider": "auto", "consent": True}}) is None
+    monkeypatch.setattr(client, "find_nemotron", lambda: 8080)
+    assert client.decisions({"rerank": {"provider": "auto", "consent": True}}) is None  # graph order by default
+    d = client.decisions({"rerank": {"provider": "nemotron", "consent": True}})
+    assert d.provider == "nemotron" and d.url == "http://127.0.0.1:8080/v1/systemone" and not d.headers
+    assert d.layout == "throughput" and d.timeout == 3.0
+    # Jev only when chosen, and only with the user's own key.
+    assert client.decisions({"rerank": {"provider": "jev", "consent": True}}).provider == "jev"
     monkeypatch.delenv("TYPESAFE_API_KEY")
-    assert decisions({"rerank": {"provider": "jev", "consent": True}}) is None
+    assert client.decisions({"rerank": {"provider": "jev", "consent": True}}) is None
     with pytest.raises(ValueError):
         Decisions(provider="nemotron", consent=True, snippets="false")
+    with pytest.raises(ValueError):
+        Decisions(provider="nemotron", consent=True, layout="fast")
+    p = Decisions(provider="nemotron", consent=True, layout="throughput").payload("q", [{"path": "a"}])
+    assert p["read_kwargs"] == {"decision_attention_layout": "state_sees_no_questions"}
+    assert Decisions(provider="nemotron", consent=True, layout="accuracy").payload("q", [{"path": "a"}])[
+        "read_kwargs"] == {"decision_attention_layout": "state_sees_own_question"}
+    # Probe: nothing listening -> None, and the answer is cached (no second probe).
+    calls = []
+    monkeypatch.setattr(dmod, "_get", lambda *a: calls.append(a) or (_ for _ in ()).throw(OSError()))
+    assert dmod.find_nemotron(cache=tmp_path) is None and len(calls) == 2
+    assert dmod.find_nemotron(cache=tmp_path) is None and len(calls) == 2
+
+
+def test_probe_only_trusts_a_decision_model(monkeypatch, tmp_path):
+    import json
+
+    from papr_code_context import decisions as dmod
+
+    other = json.dumps({"data": [{"id": "llama-3-chat"}]}).encode()
+    nemo = json.dumps({"data": [{"id": "nvidia/NVIDIA-Nemotron-3.5-Decision-8B-BF16"}]}).encode()
+    monkeypatch.setattr(dmod, "_get", lambda port, *a: (True, other if port == 8080 else nemo))
+    assert dmod.find_nemotron(cache=tmp_path) == 8000
+    assert oct((tmp_path / "nemotron.json").stat().st_mode & 0o777) == "0o600"
 
 
 def test_key_filter_does_not_skip_its_own_source(tmp_path):
@@ -238,3 +281,14 @@ def test_key_filter_does_not_skip_its_own_source(tmp_path):
     ]:
         path.write_text("-----BEGIN " + header + "-----\nfixture only\n")
         assert index.source(tmp_path, "source.py") is None
+
+
+def test_seen_not_sent_again(ctx):
+    ctx.refresh(consent=True)
+    ctx.remember("round", ["bill.py"])
+
+    class Reject:
+        def order(self, *args, **kwargs):
+            raise AssertionError("no decision needed for a single fresh file")
+
+    assert [h["path"] for h in ctx.search("invoice", session="round", ranker=Reject())["files"]] == ["time.ts"]

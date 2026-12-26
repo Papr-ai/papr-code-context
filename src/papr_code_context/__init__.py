@@ -1,4 +1,4 @@
-"""File pointers for agents. Successful grep hooks never import the ML stack."""
+"""File pointers for agents. Models load only for an explicit search or index build."""
 
 from importlib import import_module
 
@@ -11,6 +11,8 @@ _EXPORTS = {
     "Large": "models",
     "Index": "index",
     "Decisions": "decisions",
+    "Graph": "graph",
+    "rank": "rank",
 }
 __all__ = list(_EXPORTS)
 
